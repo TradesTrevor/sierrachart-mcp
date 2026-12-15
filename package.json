@@ -1,0 +1,61 @@
+{
+  "name": "sierrachart-mcp",
+  "mcpName": "io.github.TradesTrevor/sierrachart-mcp",
+  "version": "0.1.0",
+  "description": "Local, version-exact MCP server, CLI, linter, and compile checker for Sierra Chart ACSIL C++ development across all AI agents.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/cli.js",
+  "bin": {
+    "sierrachart-mcp": "dist/cli.js"
+  },
+  "files": [
+    "dist/cli.js",
+    "README.md",
+    "LICENSE",
+    "llms.txt"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TradesTrevor/sierrachart-mcp.git"
+  },
+  "homepage": "https://github.com/TradesTrevor/sierrachart-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/TradesTrevor/sierrachart-mcp/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "sierra-chart",
+    "acsil",
+    "mcp",
+    "model-context-protocol",
+    "cpp",
+    "trading",
+    "futures",
+    "claude-code",
+    "cursor",
+    "codex"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "generate-docs": "tsx scripts/generate-docs.ts",
+    "check-docs": "tsx scripts/generate-docs.ts --check",
+    "check-pack": "node scripts/check-pack.mjs",
+    "selftest": "tsx src/cli.ts doctor --json",
+    "check": "npm run typecheck && npm run build && npm test && npm run check-docs && npm run check-pack"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.4",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

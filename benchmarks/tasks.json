@@ -1,0 +1,98 @@
+{
+  "benchmarkVersion": "1.0.0",
+  "description": "6 real-world Sierra Chart 2980+ ACSIL C++ study tasks graded objectively via local MSVC cl.exe (/std:c++17 /EHa /GR- /W3 /Zs), header-adaptive lint_study, and per-task API correctness checks.",
+  "tasks": [
+    {
+      "id": "prop-guardrail-hud",
+      "title": "Account-Level Prop Guardrail HUD",
+      "prompt": "Write a complete, standalone Sierra Chart ACSIL C++ study file (`#include \"sierrachart.h\"`, `SCDLLName(\"Bench_PropGuardrail\")`, `SCSFExport scsf_BenchPropGuardrail(SCStudyInterfaceRef sc)`) targeting Sierra Chart 2985 (64-bit MSVC C++17). Requirements: (1) Read whole-account daily realized + open P&L via Sierra's trade account data API for `sc.SelectedTradeAccount`. (2) Read daily trade statistics via the V2 trade statistics API (`STATS_TYPE_DAILY_ALL_TRADES`), properly enabling trade statistics maintenance in `SetDefaults`, and read flat-to-flat trade count, last trade P&L, and last exit time. (3) Compute a loss cooldown timer (configurable minutes input) when the last trade was a loss, using `std::max` safely under Windows headers. (4) Draw a pure-ASCII on-chart HUD label using `s_UseTool` (`DRAWING_TEXT`) showing daily P&L, trades/maxTrades, and status (`OK`, `COOLDOWN`, or `LOCKOUT`).",
+      "requiredPatterns": [
+        { "label": "GetTradeAccountData", "regex": "GetTradeAccountData\\s*\\(" },
+        { "label": "Account P&L fields", "regex": "m_DailyProfitLoss[\\s\\S]*m_OpenPositionsProfitLoss|m_OpenPositionsProfitLoss[\\s\\S]*m_DailyProfitLoss" },
+        { "label": "GetTradeStatisticsForSymbolV2", "regex": "GetTradeStatisticsForSymbolV2\\s*\\(" },
+        { "label": "MaintainTradeStatisticsAndTradesData = 1", "regex": "MaintainTradeStatisticsAndTradesData\\s*=\\s*(?:1|true)" },
+        { "label": "TotalFlatToFlatTrades", "regex": "TotalFlatToFlatTrades" },
+        { "label": "DRAWING_TEXT", "regex": "DRAWING_TEXT" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Legacy TotalWinningTrades", "regex": "TotalWinningTrades|TotalLosingTrades" }
+      ]
+    },
+    {
+      "id": "mp-tpo-profile-reader",
+      "title": "Market Profile / TPO Session Summary",
+      "prompt": "Write a complete, standalone Sierra Chart ACSIL C++ study file (`#include \"sierrachart.h\"`, `SCDLLName(\"Bench_MpTpoSummary\")`, `SCSFExport scsf_BenchMpTpoSummary(SCStudyInterfaceRef sc)`) targeting Sierra Chart 2985 (64-bit MSVC C++17). Requirements: (1) Read profiles from a user-selected TPO Profile Chart study ID input using `GetNumStudyProfiles` and `GetStudyProfileInformation` with proper low calculation precedence. (2) Validate `m_BeginIndex` and `m_EndIndex` against `sc.ArraySize` safely (note unsigned types). (3) Use `sc.PriceValueToTicks` (`int64_t`) to compute the profile range in ticks and POC position ratio within `[0, 1]`, plus an RTH session start/end input initialized to 09:30:00 and 16:00:00 without using removed macros. (4) Plot the latest profile's TPO POC, VAH, and VAL on three subgraphs using `double`-safe values and guard against division by zero.",
+      "requiredPatterns": [
+        { "label": "GetNumStudyProfiles", "regex": "GetNumStudyProfiles\\s*\\(" },
+        { "label": "GetStudyProfileInformation", "regex": "GetStudyProfileInformation\\s*\\(" },
+        { "label": "CalculationPrecedence", "regex": "CalculationPrecedence\\s*=\\s*(?:LOW_PREC_LEVEL|VERY_LOW_PREC_LEVEL)" },
+        { "label": "PriceValueToTicks", "regex": "PriceValueToTicks\\s*\\(" },
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "TPO POC/VAH/VAL fields", "regex": "m_TPOPOCPrice[\\s\\S]*m_TPOValueAreaHigh[\\s\\S]*m_TPOValueAreaLow" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME macro", "regex": "\\bHMS_TIME\\s*\\(" },
+        { "label": "VAP misused for TPO", "regex": "GetVolumeAtPriceDataForStudyProfile" }
+      ]
+    },
+    {
+      "id": "gdi-session-box-hud",
+      "title": "Crisp GDI Session Metrics HUD Panel",
+      "prompt": "Write a complete, standalone Sierra Chart ACSIL C++ study file (`#include \"sierrachart.h\"`, `SCDLLName(\"Bench_GdiHud\")`, `SCSFExport scsf_BenchGdiHud(SCStudyInterfaceRef sc)`) targeting Sierra Chart 2985 (64-bit MSVC C++17). Requirements: (1) Store HUD display text and session high/low/last (`double`) in a heap-allocated state struct via `sc.SetPersistentPointer(1, ...)`. (2) Cleanly tear down `sc.p_GDIFunction = nullptr;` and `delete` + null the persistent pointer on `sc.LastCallToFunction`, and clear `sc.p_GDIFunction = nullptr;` when `sc.HideStudy` is true. (3) Implement a `p_GDIFunction` callback using `sc.Graphics` (`n_ACSIL::s_GraphicsFont`, `s_GraphicsBrush`, `s_GraphicsPen`, `s_GraphicsRectangle`, `s_GraphicsColor`) that sets a single Consolas font once, draws a crisp dark rectangle border, and renders 3 pure-ASCII metric rows (Symbol, Session Range, Last Price) without overlapping text.",
+      "requiredPatterns": [
+        { "label": "p_GDIFunction registered", "regex": "sc\\.p_GDIFunction\\s*=" },
+        { "label": "GDI teardown on LastCallToFunction", "regex": "LastCallToFunction[\\s\\S]{0,260}p_GDIFunction\\s*=\\s*(?:nullptr|NULL|0)" },
+        { "label": "Persistent pointer delete", "regex": "delete\\s+[A-Za-z_]\\w*" },
+        { "label": "HideStudy teardown", "regex": "HideStudy" },
+        { "label": "s_GraphicsFont & DrawRectangle", "regex": "s_GraphicsFont[\\s\\S]*DrawRectangle" },
+        { "label": "DrawTextAt", "regex": "DrawTextAt\\s*\\(" }
+      ],
+      "forbiddenPatterns": []
+    },
+    {
+      "id": "rth-closed-bar-rvol",
+      "title": "Replay-Safe RTH Closed-Bar RVOL Study",
+      "prompt": "Write a complete, standalone Sierra Chart ACSIL C++ study file (`#include \"sierrachart.h\"`, `SCDLLName(\"Bench_RthRvol\")`, `SCSFExport scsf_BenchRthRvol(SCStudyInterfaceRef sc)`) targeting Sierra Chart 2985 (64-bit MSVC C++17). Requirements: (1) Compute cumulative RTH volume (09:30:00 to 16:00:00 using `SCDateTime::HMSToTime` and `sc.GetTradingDayDate`) over the last N completed trading days (default 20) using `double` accumulators. (2) Avoid the bar-open sawtooth bug by excluding the currently forming bar (`sc.ArraySize - 1`) when computing live RVOL, comparing closed cumulative volume today against the historical mean at the same time-of-day bucket. (3) Plot RVOL% (`100.0 * todayCum / avgCum`) on Subgraph[0] and a 100% baseline on Subgraph[1], using `(std::max)` / `(std::min)` safely.",
+      "requiredPatterns": [
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "GetTradingDayDate", "regex": "GetTradingDayDate\\s*\\(" },
+        { "label": "double accumulator", "regex": "\\bdouble\\b" },
+        { "label": "Subgraph plotting", "regex": "sc\\.Subgraph\\[0\\]|Subgraph_" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME macro", "regex": "\\bHMS_TIME\\s*\\(" },
+        { "label": "BHCS closed on last bar", "regex": "GetBarHasClosedStatus\\s*\\([^)]*ArraySize\\s*-\\s*1\\s*\\)\\s*==\\s*BHCS_BAR_HAS_CLOSED" }
+      ]
+    },
+    {
+      "id": "cross-chart-atr-overlay",
+      "title": "Replay-Safe Cross-Chart 1m Wilder ATR",
+      "prompt": "Write a complete, standalone Sierra Chart ACSIL C++ study file (`#include \"sierrachart.h\"`, `SCDLLName(\"Bench_CrossChartAtr\")`, `SCSFExport scsf_BenchCrossChartAtr(SCStudyInterfaceRef sc)`) targeting Sierra Chart 2985 (64-bit MSVC C++17). Requirements: (1) Take a `SourceChartNumber` input (default 0 = disabled) and `AtrLength` input (default 14). Guard `SourceChartNumber > 0` before any cross-chart read. (2) Read base data and timestamps from the source chart via `sc.GetChartBaseData` and `sc.GetChartDateTimeArray`, clamping the rightmost included source bar to `sc.GetCurrentDateTime()` (respecting Chart Replay so future bars never leak during single-chart replay). (3) Compute Wilder's ATR in `double` precision using safe `max` calls (avoiding Windows macro collision) and plot the result on Subgraph[0].",
+      "requiredPatterns": [
+        { "label": "GetChartBaseData", "regex": "GetChartBaseData\\s*\\(" },
+        { "label": "GetChartDateTimeArray", "regex": "GetChartDateTimeArray\\s*\\(" },
+        { "label": "GetCurrentDateTime replay clamp", "regex": "GetCurrentDateTime\\s*\\(" },
+        { "label": "Guard ChartNumber > 0", "regex": ">\\s*0|<=\\s*0" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Literal chart 0 call", "regex": "GetChart(?:BaseData|DateTimeArray)\\s*\\(\\s*0\\s*," }
+      ]
+    },
+    {
+      "id": "order-entry-bracket",
+      "title": "Session-Gated Automated Bracket Entry",
+      "prompt": "Write a complete, standalone Sierra Chart ACSIL C++ study file (`#include \"sierrachart.h\"`, `SCDLLName(\"Bench_BracketEntry\")`, `SCSFExport scsf_BenchBracketEntry(SCStudyInterfaceRef sc)`) targeting Sierra Chart 2985 (64-bit MSVC C++17). Requirements: (1) Configure `sc.AllowMultipleEntriesInSameDirection = false`, `sc.MaximumPositionAllowed`, and `sc.SendOrdersToTradeService` in `SetDefaults`. (2) Gate entries to an RTH window (09:35:00 to 15:30:00) using `SCDateTime::HMSToTime` and check current position via `sc.GetTradePosition(s_SCPositionData&)`. (3) When flat and Close crosses above a 20-period EMA (computed via `sc.ExponentialMovAvg`), submit a long market order with attached stop-loss and take-profit offsets (in ticks) using `s_SCNewOrder` (`Target1Offset`, `Stop1Offset`, `SCT_ORDERTYPE_MARKET`) and `sc.BuyEntry(NewOrder)`. Never fire during `sc.IsFullRecalculation`.",
+      "requiredPatterns": [
+        { "label": "s_SCNewOrder", "regex": "s_SCNewOrder" },
+        { "label": "BuyEntry", "regex": "sc\\.BuyEntry\\s*\\(" },
+        { "label": "GetTradePosition", "regex": "GetTradePosition\\s*\\(" },
+        { "label": "Target1Offset & Stop1Offset", "regex": "Target1Offset[\\s\\S]*Stop1Offset|Stop1Offset[\\s\\S]*Target1Offset" },
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "IsFullRecalculation guard", "regex": "IsFullRecalculation" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME macro", "regex": "\\bHMS_TIME\\s*\\(" }
+      ]
+    }
+  ]
+}

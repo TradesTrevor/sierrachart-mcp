@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Verify tag matches package.json and placeholders are replaced
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const srv = JSON.parse(fs.readFileSync("server.json", "utf8"));
+            const tag = process.env.GITHUB_REF_NAME || "";
+            if (tag !== "v" + pkg.version) {
+              throw new Error(`Tag ${tag} does not match package.json version ${pkg.version}`);
+            }
+            if (srv.version !== pkg.version) {
+              throw new Error(`server.json version ${srv.version} does not match package.json ${pkg.version}`);
+            }
+            if (!srv.packages?.[0] || srv.packages[0].version !== pkg.version) {
+              throw new Error(`server.json packages[0].version does not match package.json ${pkg.version}`);
+            }
+            if (pkg.mcpName !== srv.name) {
+              throw new Error(`package.json mcpName (${pkg.mcpName}) must match server.json name (${srv.name})`);
+            }
+            if (typeof srv.description !== "string" || srv.description.length > 100) {
+              throw new Error(`server.json description must be <= 100 chars (got ${srv.description?.length})`);
+            }
+            const rawPkg = fs.readFileSync("package.json", "utf8");
+            const rawSrv = fs.readFileSync("server.json", "utf8");
+            if (rawPkg.includes("<YOUR_GITHUB_USER>") || rawSrv.includes("<YOUR_GITHUB_USER>")) {
+              throw new Error("Replace <YOUR_GITHUB_USER> in package.json and server.json before tagging a release.");
+            }
+          '
+
+      - run: npm ci --ignore-scripts
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run check
+
+      - name: Pack tarball and SHA256SUMS
+        run: |
+          TGZ=$(npm pack --silent)
+          sha256sum "$TGZ" > SHA256SUMS.txt
+          mkdir -p release-artifacts
+          mv "$TGZ" SHA256SUMS.txt release-artifacts/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-artifacts
+          path: release-artifacts/
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-artifacts
+          path: release-artifacts/
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Upgrade npm to pinned 11.5.2 for OIDC Trusted Publishing
+        run: npm install -g npm@11.5.2 && npm --version
+
+      - name: Publish tarball to npm via OIDC Trusted Publishing
+        run: |
+          TGZ=$(ls release-artifacts/*.tgz)
+          npm publish "$TGZ" --provenance --access public
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.tgz
+            release-artifacts/SHA256SUMS.txt

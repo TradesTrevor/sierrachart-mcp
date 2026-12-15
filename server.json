@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.TradesTrevor/sierrachart-mcp",
+  "description": "Local, version-exact MCP server, linter, and MSVC compile checker for Sierra Chart ACSIL C++.",
+  "repository": {
+    "url": "https://github.com/TradesTrevor/sierrachart-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "sierrachart-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SIERRACHART_DIR",
+          "description": "Optional path to your local Sierra Chart installation (auto-detected if omitted).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

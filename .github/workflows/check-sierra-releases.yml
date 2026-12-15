@@ -1,0 +1,87 @@
+name: Check Sierra Chart Releases
+
+on:
+  schedule:
+    # Weekly on Monday at 13:00 UTC
+    - cron: '0 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-whats-new:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check Sierra Chart Whats_New.php for latest build number
+        id: check
+        run: |
+          node -e '
+            (async () => {
+              const res = await fetch("https://www.sierrachart.com/index.php?page=doc/Whats_New.php", {
+                headers: { "User-Agent": "sierrachart-mcp-release-watcher" }
+              });
+              if (!res.ok) throw new Error("HTTP " + res.status);
+              const html = await res.text();
+              const matches = [...html.matchAll(/\bVersion\s+(\d{4,5})\b/gi)].map(m => Number(m[1]));
+              const latest = matches.length ? Math.max(...matches) : 0;
+              if (!latest) throw new Error("Could not parse latest Sierra Chart version number");
+              console.log("Latest Sierra Chart version:", latest);
+              const fs = require("node:fs");
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `latest=${latest}\n`);
+            })().catch(err => { console.error(err); process.exit(1); });
+          '
+
+      - name: Open triage issue if new Sierra Chart version detected
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          LATEST_BUILD: ${{ steps.check.outputs.latest }}
+        with:
+          script: |
+            const latest = process.env.LATEST_BUILD;
+            if (!latest || !/^\d{4,5}$/.test(latest)) {
+              core.setFailed(`Unexpected LATEST_BUILD value: ${latest}`);
+              return;
+            }
+            const label = 'sierra-release';
+            const title = `Sierra Chart build ${latest} released: verify ACSIL parser & lint rules`;
+            const existing = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'all',
+              labels: label,
+              per_page: 100,
+            });
+            if (existing.some((i) => i.title.includes(`build ${latest}`))) {
+              core.info(`Issue for Sierra Chart build ${latest} already exists.`);
+              return;
+            }
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: label,
+                color: '1d76db',
+                description: 'Automated Sierra Chart release verification',
+              });
+            } catch {
+              // label already exists
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              labels: [label],
+              body: [
+                `Detected Sierra Chart **build ${latest}** on \`Whats_New.php\`.`,
+                '',
+                'Triage checklist:',
+                '1. Update local Sierra Chart and run `sierrachart-mcp doctor --json` and confirm `parserSelfCheck.degraded === false`.',
+                '2. Run `sierrachart-mcp diff` to inspect added, removed, or changed ACSIL declarations.',
+                '3. Add any new header-adaptive lint rules to `src/core/lint.ts` if breaking header changes landed.',
+                '4. Note: users automatically get exact header declarations immediately upon updating Sierra Chart locally, even before a new `sierrachart-mcp` release.',
+              ].join('\n'),
+            });
