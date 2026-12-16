@@ -70,7 +70,7 @@ function renderLlmsTxt(): string {
 
   return `# sierrachart-mcp
 
-> Local, version-exact MCP server, CLI, 14-rule header-adaptive static linter, and 3-layer sandboxed MSVC compile checker for Sierra Chart ACSIL C++ development. Zero telemetry, MIT-licensed, works across all AI coding agents.
+> Local, version-exact MCP server, CLI, 16-rule header-adaptive static linter, and 3-layer sandboxed MSVC compile checker for Sierra Chart ACSIL C++ development. Zero telemetry, MIT-licensed, works across all AI coding agents.
 
 ## Quick Install & Setup
 
@@ -112,7 +112,7 @@ ${promptLines.join('\n')}
 - [skills/acsil-dev/SKILL.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/skills/acsil-dev/SKILL.md): Portable Agent Skill for Sierra Chart ACSIL C++ development
 - [templates/AGENTS.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/templates/AGENTS.md): Drop-in study repo instructions for Codex, Claude Code, and terminal agents
 - [templates/sierrachart.mdc](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/templates/sierrachart.mdc): Cursor rule file for \`.cpp\` / \`.h\` study repos
-- [benchmarks/results/2026-12-15.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/benchmarks/results/2026-12-15.md): Reproducible A/B benchmark report and grader methodology
+- [benchmarks/results/2026-12-15-v2.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/benchmarks/results/2026-12-15-v2.md): 45-study (15 tasks x 3 arms) reproducible benchmark report with Fisher exact p-values and grader methodology
 - [CONTRIBUTING.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/CONTRIBUTING.md): Local dev checks and strict legal hygiene rules
 - [CHANGELOG.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/CHANGELOG.md): Release history
 `

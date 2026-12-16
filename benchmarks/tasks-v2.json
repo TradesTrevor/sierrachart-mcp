@@ -1,0 +1,217 @@
+{
+  "benchmarkVersion": "2.0.0",
+  "description": "15 realistic trader-phrased Sierra Chart 2985 ACSIL C++ tasks across 3 arms (45 studies total): Baseline (no headers/compiler), Raw ACS_Source + cl.exe (no MCP), and sierrachart-mcp. Prompts describe trading requirements without spoon-feeding exact C++ struct or enum names.",
+  "tasks": [
+    {
+      "id": "01-prop-guardrail-hud",
+      "title": "Account-Level Prop Guardrail HUD",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench01_PropGuardrail\")`, `SCSFExport scsf_Bench01PropGuardrail(SCStudyInterfaceRef sc)`). Requirements: (1) Read whole-account daily realized plus open P&L for the chart's selected trade account. (2) Read daily trade statistics using Sierra's V2 trade statistics API (make sure trade statistics maintenance is properly enabled), tracking flat-to-flat daily trade count, last trade P&L, and last exit timestamp. (3) Enforce a configurable max daily loss ($), max trades per day, and post-loss cooldown (minutes). (4) Draw a pure-ASCII on-chart HUD text box showing daily P&L, trades/maxTrades, and status (`OK`, `COOLDOWN`, or `LOCKOUT`).",
+      "requiredPatterns": [
+        { "label": "GetTradeAccountData", "regex": "GetTradeAccountData\\s*\\(" },
+        { "label": "Daily + Open Account P&L", "regex": "m_DailyProfitLoss[\\s\\S]*m_OpenPositionsProfitLoss|m_OpenPositionsProfitLoss[\\s\\S]*m_DailyProfitLoss" },
+        { "label": "GetTradeStatisticsForSymbolV2", "regex": "GetTradeStatisticsForSymbolV2\\s*\\(" },
+        { "label": "MaintainTradeStatisticsAndTradesData = 1", "regex": "MaintainTradeStatisticsAndTradesData\\s*=\\s*(?:1|true)" },
+        { "label": "TotalFlatToFlatTrades", "regex": "TotalFlatToFlatTrades" },
+        { "label": "DRAWING_TEXT", "regex": "DRAWING_TEXT" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Legacy TotalWinningTrades", "regex": "TotalWinningTrades|TotalLosingTrades" }
+      ]
+    },
+    {
+      "id": "02-mp-tpo-profile-reader",
+      "title": "Market Profile / TPO Session Summary",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench02_MpTpoSummary\")`, `SCSFExport scsf_Bench02MpTpoSummary(SCStudyInterfaceRef sc)`). Requirements: (1) Take a Study ID input pointing to a TPO Profile Chart study on the same chart and configure low calculation precedence so it runs after the TPO study. (2) Read all profiles from that study, safely validate the profile bar index bounds against chart array size, and compute the latest profile's range in integer ticks and POC location ratio in [0, 1]. (3) Include configurable RTH start/end time inputs defaulting to 09:30:00 and 16:00:00. (4) Plot the latest profile's TPO POC, VAH, and VAL on three subgraphs in double precision.",
+      "requiredPatterns": [
+        { "label": "GetNumStudyProfiles", "regex": "GetNumStudyProfiles\\s*\\(" },
+        { "label": "GetStudyProfileInformation", "regex": "GetStudyProfileInformation\\s*\\(" },
+        { "label": "Low CalculationPrecedence", "regex": "CalculationPrecedence\\s*=\\s*(?:LOW_PREC_LEVEL|VERY_LOW_PREC_LEVEL)" },
+        { "label": "PriceValueToTicks", "regex": "PriceValueToTicks\\s*\\(" },
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "TPO POC/VAH/VAL", "regex": "m_TPOPOCPrice[\\s\\S]*m_TPOValueAreaHigh[\\s\\S]*m_TPOValueAreaLow" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME", "regex": "\\bHMS_TIME\\s*\\(" },
+        { "label": "VAP misused for TPO", "regex": "GetVolumeAtPriceDataForStudyProfile" }
+      ]
+    },
+    {
+      "id": "03-gdi-session-box-hud",
+      "title": "Crisp GDI Session Metrics HUD Panel",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench03_GdiHud\")`, `SCSFExport scsf_Bench03GdiHud(SCStudyInterfaceRef sc)`). Requirements: (1) Allocate a small HUD state struct on the heap via a persistent pointer holding Symbol, Session High/Low/Range, and Last price in double precision. (2) Cleanly clear the GDI callback and free the persistent pointer when the study is removed, and detach the GDI callback when the study is hidden. (3) Implement a Sierra Chart GDI drawing callback using sc.Graphics with a single Consolas font, a dark filled rectangle with 1px border, and 3 pure-ASCII metric rows with proper GDI state resets.",
+      "requiredPatterns": [
+        { "label": "p_GDIFunction registered", "regex": "sc\\.p_GDIFunction\\s*=" },
+        { "label": "LastCallToFunction teardown", "regex": "LastCallToFunction[\\s\\S]{0,300}p_GDIFunction\\s*=\\s*(?:nullptr|NULL|0)" },
+        { "label": "Heap delete cleanup", "regex": "delete\\s+[A-Za-z_]\\w*" },
+        { "label": "HideStudy teardown", "regex": "HideStudy" },
+        { "label": "DrawRectangle & DrawTextAt", "regex": "DrawRectangle\\s*\\([\\s\\S]*DrawTextAt\\s*\\(" }
+      ],
+      "forbiddenPatterns": []
+    },
+    {
+      "id": "04-rth-closed-bar-rvol",
+      "title": "Replay-Safe RTH Closed-Bar RVOL",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench04_RthRvol\")`, `SCSFExport scsf_Bench04RthRvol(SCStudyInterfaceRef sc)`). Requirements: (1) Compute cumulative RTH volume (09:30:00 to 16:00:00 using CME trading-day dates) across the prior N completed sessions (default 20) using double accumulators. (2) Prevent the bar-open sawtooth drop by excluding the currently forming bar from live cumulative RVOL, comparing closed-bar cumulative volume today against the historical average at the same time-of-day bucket. (3) Plot RVOL% (`100.0 * todayCum / avgCum`) on Subgraph 0 and a 100% reference line on Subgraph 1.",
+      "requiredPatterns": [
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "GetTradingDayDate", "regex": "GetTradingDayDate\\s*\\(" },
+        { "label": "double precision", "regex": "\\bdouble\\b" },
+        { "label": "Subgraph output", "regex": "sc\\.Subgraph\\[0\\]|Subgraph_" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME", "regex": "\\bHMS_TIME\\s*\\(" },
+        { "label": "BHCS closed on last bar", "regex": "GetBarHasClosedStatus\\s*\\([^)]*ArraySize\\s*-\\s*1\\s*\\)\\s*==\\s*BHCS_BAR_HAS_CLOSED" }
+      ]
+    },
+    {
+      "id": "05-cross-chart-atr-overlay",
+      "title": "Replay-Safe Cross-Chart 1m Wilder ATR",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench05_CrossChartAtr\")`, `SCSFExport scsf_Bench05CrossChartAtr(SCStudyInterfaceRef sc)`). Requirements: (1) Take a Source Chart Number input (default 0 = disabled) and ATR Length input (default 14); never call cross-chart APIs when Source Chart Number is 0. (2) Read base data and bar timestamps from the source chart and clamp the rightmost included source bar to the current chart/replay clock so single-chart Chart Replay never leaks future bars from a live 1-minute chart. (3) Compute Wilder's ATR in double precision and plot it on Subgraph 0.",
+      "requiredPatterns": [
+        { "label": "GetChartBaseData", "regex": "GetChartBaseData\\s*\\(" },
+        { "label": "GetChartDateTimeArray", "regex": "GetChartDateTimeArray\\s*\\(" },
+        { "label": "Replay clock check", "regex": "GetCurrentDateTime\\s*\\(|CurrentDateTimeForReplay" },
+        { "label": "Guard chart number", "regex": ">\\s*0|<=\\s*0|==\\s*0" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Literal chart 0 call", "regex": "GetChart(?:BaseData|DateTimeArray)\\s*\\(\\s*0\\s*," }
+      ]
+    },
+    {
+      "id": "06-order-entry-bracket",
+      "title": "Session-Gated Automated Bracket Entry",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench06_BracketEntry\")`, `SCSFExport scsf_Bench06BracketEntry(SCStudyInterfaceRef sc)`). Requirements: (1) Configure single-direction entry protection, max position allowed, attached orders support, and live/sim routing in SetDefaults. (2) Gate entries to 09:35:00-15:30:00 and check current open position via Sierra's trade position API. (3) When flat on a completed bar and Close crosses above a 20-period EMA, submit a market buy entry with attached stop-loss and take-profit offsets (converted from tick inputs using TickSize). Never submit orders during full recalculation.",
+      "requiredPatterns": [
+        { "label": "s_SCNewOrder", "regex": "s_SCNewOrder" },
+        { "label": "BuyEntry", "regex": "sc\\.BuyEntry\\s*\\(" },
+        { "label": "GetTradePosition", "regex": "GetTradePosition\\s*\\(" },
+        { "label": "Target1Offset & Stop1Offset", "regex": "Target1Offset[\\s\\S]*Stop1Offset|Stop1Offset[\\s\\S]*Target1Offset" },
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "IsFullRecalculation guard", "regex": "IsFullRecalculation" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME", "regex": "\\bHMS_TIME\\s*\\(" }
+      ]
+    },
+    {
+      "id": "07-dom-depth-imbalance",
+      "title": "DOM Top-N Bid/Ask Depth Imbalance",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench07_DomImbalance\")`, `SCSFExport scsf_Bench07DomImbalance(SCStudyInterfaceRef sc)`). Requirements: (1) Enable market depth data in SetDefaults and take a configurable Depth Levels input (default 5, range 1-20). (2) Sum total bid depth quantity and total ask depth quantity across the top N available levels of the DOM using Sierra's market depth entry API. (3) Compute imbalance percentage `100.0 * (bidSum - askSum) / (bidSum + askSum)` (guarding against zero total depth) and plot it on Subgraph 0 with a zero reference line on Subgraph 1.",
+      "requiredPatterns": [
+        { "label": "UsesMarketDepthData = 1", "regex": "UsesMarketDepthData\\s*=\\s*(?:1|true)" },
+        { "label": "GetBidMarketDepthEntryAtLevel", "regex": "GetBidMarketDepthEntryAtLevel\\s*\\(" },
+        { "label": "GetAskMarketDepthEntryAtLevel", "regex": "GetAskMarketDepthEntryAtLevel\\s*\\(" },
+        { "label": "s_MarketDepthEntry", "regex": "s_MarketDepthEntry" }
+      ],
+      "forbiddenPatterns": []
+    },
+    {
+      "id": "08-tpo-single-print-detector",
+      "title": "Market Profile Single Print & Tail Detector",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench08_TpoSinglePrints\")`, `SCSFExport scsf_Bench08TpoSinglePrints(SCStudyInterfaceRef sc)`). Requirements: (1) Read the latest profile from a user-selected TPO Profile Chart Study ID (with low calculation precedence). (2) Reconstruct exact per-tick TPO period counts directly from the chart bars within the profile's begin/end bar range bucketed into 30-minute TPO periods (do NOT use Volume-at-Price data since VAP has no TPO counts). (3) Count interior single-print ticks (TPO count == 1 strictly between the lowest and highest ticks with count >= 2) and plot the interior single-print count on Subgraph 0 and upper/lower tail lengths (in ticks) on Subgraphs 1 and 2.",
+      "requiredPatterns": [
+        { "label": "GetStudyProfileInformation", "regex": "GetStudyProfileInformation\\s*\\(" },
+        { "label": "Low CalculationPrecedence", "regex": "CalculationPrecedence\\s*=\\s*(?:LOW_PREC_LEVEL|VERY_LOW_PREC_LEVEL)" },
+        { "label": "PriceValueToTicks", "regex": "PriceValueToTicks\\s*\\(" },
+        { "label": "m_BeginIndex & m_EndIndex", "regex": "m_BeginIndex[\\s\\S]*m_EndIndex" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "VAP misused for TPO", "regex": "GetVolumeAtPriceDataForStudyProfile" }
+      ]
+    },
+    {
+      "id": "09-vap-bar-delta-poc",
+      "title": "Bar Volume-at-Price (VAP) POC & Max-Level Delta",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench09_VapBarPoc\")`, `SCSFExport scsf_Bench09VapBarPoc(SCStudyInterfaceRef sc)`). Requirements: (1) Enable per-bar Volume-at-Price maintenance in SetDefaults. (2) For each bar, iterate its Volume-at-Price elements via Sierra's VAP container API, find the price level with the highest total volume (bar POC), convert its tick price to a double price using TickSize, and compute delta (`AskVolume - BidVolume`) at that bar POC level. (3) Plot the bar POC price on Subgraph 0 and store the POC delta in Subgraph 1 (hidden or separate).",
+      "requiredPatterns": [
+        { "label": "MaintainVolumeAtPriceData = 1", "regex": "MaintainVolumeAtPriceData\\s*=\\s*(?:1|true)" },
+        { "label": "VolumeAtPriceForBars", "regex": "VolumeAtPriceForBars" },
+        { "label": "s_VolumeAtPriceV2", "regex": "s_VolumeAtPriceV2" },
+        { "label": "AskVolume & BidVolume", "regex": "AskVolume[\\s\\S]*BidVolume|BidVolume[\\s\\S]*AskVolume" }
+      ],
+      "forbiddenPatterns": []
+    },
+    {
+      "id": "10-es-nq-smt-divergence",
+      "title": "Cross-Chart ES/NQ Swing SMT Divergence",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench10_SmtDivergence\")`, `SCSFExport scsf_Bench10SmtDivergence(SCStudyInterfaceRef sc)`). Requirements: (1) Take a Comparison Chart Number input (default 0 = disabled) and Pivot Lookback input (default 3). Guard against chart number 0. (2) Read the comparison chart's base data and align bar indexes using Sierra's nearest-match datetime index helper. (3) Detect when the primary chart makes a higher confirmed swing high while the comparison chart makes a lower swing high (bearish SMT) or vice versa on swing lows (bullish SMT), and plot signal markers on Subgraphs 0 and 1 plus a pure-ASCII text label.",
+      "requiredPatterns": [
+        { "label": "GetChartBaseData", "regex": "GetChartBaseData\\s*\\(" },
+        { "label": "GetNearestMatchForDateTimeIndex", "regex": "GetNearestMatchForDateTimeIndex\\s*\\(" },
+        { "label": "Guard chart 0", "regex": ">\\s*0|<=\\s*0|==\\s*0" },
+        { "label": "Subgraph markers", "regex": "sc\\.Subgraph\\[0\\]|Subgraph_" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Literal chart 0 call", "regex": "GetChart(?:BaseData|DateTimeArray)\\s*\\(\\s*0\\s*," }
+      ]
+    },
+    {
+      "id": "11-ib-extension-tracker",
+      "title": "RTH Initial Balance & Extension Lines",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench11_IbExtensions\")`, `SCSFExport scsf_Bench11IbExtensions(SCStudyInterfaceRef sc)`). Requirements: (1) Track each trading day's Initial Balance (09:30:00 to 10:30:00, configurable start/end inputs) High and Low in double precision using CME trading-day dates. (2) Once 10:30:00 passes, plot IB High, IB Low, IB Mid, +1.5x IB Extension, and -1.5x IB Extension on 5 subgraphs for the rest of the RTH session. (3) Draw a pure-ASCII on-chart status label showing current IB width in points and whether price is inside, above, or below IB.",
+      "requiredPatterns": [
+        { "label": "GetTradingDayDate", "regex": "GetTradingDayDate\\s*\\(" },
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "s_UseTool text label", "regex": "s_UseTool[\\s\\S]*DRAWING_TEXT" },
+        { "label": "5 Subgraphs", "regex": "Subgraph\\[4\\]" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME", "regex": "\\bHMS_TIME\\s*\\(" }
+      ]
+    },
+    {
+      "id": "12-trailing-stop-manager",
+      "title": "Automated Breakeven & Trailing Stop Manager",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench12_TrailStop\")`, `SCSFExport scsf_Bench12TrailStop(SCStudyInterfaceRef sc)`). Requirements: (1) Never run order modification logic during full recalculation or when flat. (2) Read current open position (quantity and average entry price) via Sierra's trade position API, and locate the nearest working stop order via Sierra's stop-order lookup API. (3) When an open long or short position reaches a configurable profit trigger (in ticks), move the stop to breakeven plus offset; when further in profit, trail the stop by a configurable tick distance (only moving in the favorable direction) using Sierra's ModifyOrder API.",
+      "requiredPatterns": [
+        { "label": "GetTradePosition", "regex": "GetTradePosition\\s*\\(" },
+        { "label": "GetNearestStopOrder", "regex": "GetNearestStopOrder\\s*\\(" },
+        { "label": "ModifyOrder", "regex": "ModifyOrder\\s*\\(" },
+        { "label": "s_SCNewOrder", "regex": "s_SCNewOrder" },
+        { "label": "IsFullRecalculation guard", "regex": "IsFullRecalculation" }
+      ],
+      "forbiddenPatterns": []
+    },
+    {
+      "id": "13-async-http-regime-badge",
+      "title": "Non-Blocking Async HTTP Regime Badge",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench13_HttpBadge\")`, `SCSFExport scsf_Bench13HttpBadge(SCStudyInterfaceRef sc)`). Requirements: (1) Poll a configurable URL every 60 seconds using Sierra Chart's non-blocking async HTTP request API (never use Sleep or blocking WinHTTP calls). (2) Track request state cleanly using persistent variables so only one request is in flight at a time, parse a simple key=value line like `REGIME=TREND` from the response, and handle HTTP error/empty states gracefully. (3) Render the latest parsed regime and age in seconds in a pure-ASCII on-chart badge using s_UseTool.",
+      "requiredPatterns": [
+        { "label": "MakeHTTPRequest", "regex": "MakeHTTPRequest\\s*\\(" },
+        { "label": "HTTPResponse", "regex": "HTTPResponse" },
+        { "label": "DRAWING_TEXT", "regex": "DRAWING_TEXT" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Blocking Sleep or WinHTTP", "regex": "\\b(?:Sleep\\s*\\(|WinHttpSendRequest|URLDownloadToFile)" }
+      ]
+    },
+    {
+      "id": "14-rth-anchored-vwap-bands",
+      "title": "RTH-Anchored VWAP & StdDev Bands",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench14_RthVwap\")`, `SCSFExport scsf_Bench14RthVwap(SCStudyInterfaceRef sc)`). Requirements: (1) Reset cumulative volume, cumulative PV, and cumulative variance at the start of each RTH session (09:30:00, configurable start time input) using CME trading-day dates. (2) Compute VWAP and volume-weighted standard deviation in double precision (guarding against zero volume and negative floating-point variance before sqrt). (3) Plot VWAP, +1 SD, -1 SD, +2 SD, and -2 SD on 5 line subgraphs.",
+      "requiredPatterns": [
+        { "label": "GetTradingDayDate", "regex": "GetTradingDayDate\\s*\\(" },
+        { "label": "HMSToTime", "regex": "HMSToTime\\s*\\(" },
+        { "label": "double precision + sqrt", "regex": "sqrt\\s*\\(" },
+        { "label": "5 Subgraphs", "regex": "Subgraph\\[4\\]" }
+      ],
+      "forbiddenPatterns": [
+        { "label": "Removed HMS_TIME", "regex": "\\bHMS_TIME\\s*\\(" }
+      ]
+    },
+    {
+      "id": "15-time-and-sales-sweep-alert",
+      "title": "Time & Sales Aggressive Sweep Detector",
+      "prompt": "Write a complete standalone Sierra Chart 2985 ACSIL C++ study (`SCDLLName(\"Bench15_TsSweep\")`, `SCSFExport scsf_Bench15TsSweep(SCStudyInterfaceRef sc)`). Requirements: (1) Read recent Time & Sales records via Sierra's Time & Sales API, tracking the last processed sequence number in a 64-bit persistent integer so records are never double-counted across updates. (2) Aggregate consecutive bid-side and ask-side trades at the same millisecond/price window and detect aggressive sweeps >= a configurable minimum contract threshold (default 50). (3) Plot buy/sell sweep markers on Subgraphs 0 and 1 and trigger a Sierra Chart alert when a new live sweep is detected (never alerting during full recalculation).",
+      "requiredPatterns": [
+        { "label": "GetTimeAndSales", "regex": "GetTimeAndSales\\s*\\(" },
+        { "label": "c_SCTimeAndSalesArray", "regex": "c_SCTimeAndSalesArray" },
+        { "label": "SC_TS_BID & SC_TS_ASK", "regex": "SC_TS_BID[\\s\\S]*SC_TS_ASK|SC_TS_ASK[\\s\\S]*SC_TS_BID" },
+        { "label": "Sequence tracking", "regex": "Sequence" },
+        { "label": "SetAlert", "regex": "SetAlert\\s*\\(" },
+        { "label": "IsFullRecalculation guard", "regex": "IsFullRecalculation" }
+      ],
+      "forbiddenPatterns": []
+    }
+  ]
+}

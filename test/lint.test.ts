@@ -13,6 +13,8 @@ describe('header-adaptive ACSIL linter', () => {
         'SCSFExport scsf_Buggy(SCStudyInterfaceRef sc) {',
         '  int x = std::max(1, 2);',
         '  int t = HMS_TIME(9, 30, 0);',
+        '  int t2 = HMSToTime(9, 30, 0);',
+        '  sc.FreeDLL = 0;',
         '  n_ACSIL::s_TradeStatistics st;',
         '  sc.GetTradeStatisticsForSymbolV2(3, st);',
         '  int wins = st.TotalWinningTrades;',
@@ -28,6 +30,8 @@ describe('header-adaptive ACSIL linter', () => {
       const rules = new Set(res.findings.map((f) => f.rule))
       expect(rules.has('bare-minmax-macro')).toBe(true)
       expect(rules.has('removed-macro-hms-time')).toBe(true)
+      expect(rules.has('unqualified-hms-to-time')).toBe(true)
+      expect(rules.has('removed-freedll-member')).toBe(true)
       expect(rules.has('legacy-trade-stats-fields')).toBe(true)
       expect(rules.has('missing-maintain-trade-stats')).toBe(true)
       expect(rules.has('bhcs-closed-on-last-bar')).toBe(true)

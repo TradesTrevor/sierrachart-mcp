@@ -23,7 +23,7 @@ interface BenchTask {
 
 interface TaskGrade {
   taskId: string
-  arm: 'baseline' | 'mcp'
+  arm: string
   fileExists: boolean
   compileOk: boolean
   compileErrors: number
@@ -40,8 +40,50 @@ interface TaskGrade {
   firstError?: string
 }
 
+function logFactorial(n: number): number {
+  let s = 0
+  for (let i = 2; i <= n; ++i) s += Math.log(i)
+  return s
+}
+
+function hypergeomP(a: number, b: number, c: number, d: number): number {
+  const n = a + b + c + d
+  return Math.exp(
+    logFactorial(a + b) +
+      logFactorial(c + d) +
+      logFactorial(a + c) +
+      logFactorial(b + d) -
+      logFactorial(n) -
+      logFactorial(a) -
+      logFactorial(b) -
+      logFactorial(c) -
+      logFactorial(d)
+  )
+}
+
+/**
+ * Exact two-sided Fisher's exact test p-value for a 2x2 pass/fail contingency table.
+ */
+function fisherExactTwoSided(passA: number, failA: number, passB: number, failB: number): number {
+  const r1 = passA + failA
+  const c1 = passA + passB
+  const n = r1 + passB + failB
+  const pObs = hypergeomP(passA, failA, passB, failB)
+  const minA = Math.max(0, c1 - (passB + failB))
+  const maxA = Math.min(r1, c1)
+  let p = 0
+  for (let a = minA; a <= maxA; ++a) {
+    const b = r1 - a
+    const c = c1 - a
+    const d = n - r1 - c
+    const pa = hypergeomP(a, b, c, d)
+    if (pa <= pObs + 1e-12) p += pa
+  }
+  return Number(Math.min(1, p).toFixed(6))
+}
+
 async function gradeArm(
-  arm: 'baseline' | 'mcp',
+  arm: string,
   armDir: string,
   tasks: BenchTask[],
   sierraDir: string,
@@ -135,21 +177,27 @@ async function gradeArm(
 function summarize(grades: TaskGrade[]) {
   const n = grades.length
   const compilePass = grades.filter((g) => g.compileOk).length
+  const zeroWarningCompile = grades.filter((g) => g.compileOk && g.compileWarnings === 0).length
+  const lintClean = grades.filter((g) => g.lintErrors === 0 && g.lintWarnings === 0).length
   const fullPass = grades.filter((g) => g.fullPass).length
   const totalCompileErrors = grades.reduce((a, g) => a + g.compileErrors, 0)
   const totalCompileWarnings = grades.reduce((a, g) => a + g.compileWarnings, 0)
   const totalLintErrors = grades.reduce((a, g) => a + g.lintErrors, 0)
   const totalLintWarnings = grades.reduce((a, g) => a + g.lintWarnings, 0)
+  const avgCompileMs = n ? Math.round(grades.reduce((a, g) => a + g.compileDurationMs, 0) / n) : 0
   return {
     tasks: n,
     compilePass,
     compilePassPct: n ? Math.round((compilePass / n) * 100) : 0,
+    zeroWarningCompile,
+    lintClean,
     fullPass,
     fullPassPct: n ? Math.round((fullPass / n) * 100) : 0,
     totalCompileErrors,
     totalCompileWarnings,
     totalLintErrors,
     totalLintWarnings,
+    avgCompileMs,
   }
 }
 
@@ -157,25 +205,69 @@ async function main() {
   const cfg = loadRuntimeConfig()
   if (!cfg.sierraDir) throw new Error('Sierra Chart not found locally; set SIERRACHART_DIR.')
 
-  const tasksFile = JSON.parse(fs.readFileSync(path.join(ROOT, 'benchmarks', 'tasks.json'), 'utf8')) as {
+  const runDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(ROOT, 'benchmarks', 'runs', 'latest')
+  const tasksPath = process.argv[3]
+    ? path.resolve(process.argv[3])
+    : path.join(ROOT, 'benchmarks', 'tasks.json')
+
+  const tasksFile = JSON.parse(fs.readFileSync(tasksPath, 'utf8')) as {
+    benchmarkVersion?: string
     tasks: BenchTask[]
   }
-  const runDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(ROOT, 'benchmarks', 'runs', 'latest')
-  const baselineDir = path.join(runDir, 'baseline')
-  const mcpDir = path.join(runDir, 'mcp')
 
-  const baseline = await gradeArm('baseline', baselineDir, tasksFile.tasks, cfg.sierraDir, cfg.cacheDir)
-  const mcp = await gradeArm('mcp', mcpDir, tasksFile.tasks, cfg.sierraDir, cfg.cacheDir)
+  // Detect arms present under runDir (supports 2-arm [baseline, mcp] or 3-arm [baseline, raw-acs, mcp])
+  const candidateArms = ['baseline', 'raw-acs', 'mcp']
+  const activeArms = candidateArms.filter((arm) => fs.existsSync(path.join(runDir, arm)))
+  if (activeArms.length === 0) {
+    throw new Error(`No arm directories (${candidateArms.join(', ')}) found under ${runDir}`)
+  }
+
+  const armGrades: Record<string, TaskGrade[]> = {}
+  const summary: Record<string, ReturnType<typeof summarize>> = {}
+
+  for (const arm of activeArms) {
+    const grades = await gradeArm(arm, path.join(runDir, arm), tasksFile.tasks, cfg.sierraDir, cfg.cacheDir)
+    armGrades[arm] = grades
+    summary[arm] = summarize(grades)
+  }
+
+  const stats: Record<string, unknown> = {}
+  if (summary['baseline'] && summary['mcp']) {
+    const b = summary['baseline']
+    const m = summary['mcp']
+    stats['fisherCompileBaselineVsMcp'] = fisherExactTwoSided(
+      b.compilePass,
+      b.tasks - b.compilePass,
+      m.compilePass,
+      m.tasks - m.compilePass
+    )
+    stats['fisherFullPassBaselineVsMcp'] = fisherExactTwoSided(
+      b.fullPass,
+      b.tasks - b.fullPass,
+      m.fullPass,
+      m.tasks - m.fullPass
+    )
+  }
+  if (summary['raw-acs'] && summary['mcp']) {
+    const r = summary['raw-acs']
+    const m = summary['mcp']
+    stats['fisherFullPassRawAcsVsMcp'] = fisherExactTwoSided(
+      r.fullPass,
+      r.tasks - r.fullPass,
+      m.fullPass,
+      m.tasks - m.fullPass
+    )
+  }
 
   const report = {
     gradedAt: new Date().toISOString(),
+    benchmarkVersion: tasksFile.benchmarkVersion ?? '1.0.0',
+    tasksFile: path.basename(tasksPath),
     sierraDir: cfg.sierraDir,
-    summary: {
-      baseline: summarize(baseline),
-      mcp: summarize(mcp),
-    },
-    baseline,
-    mcp,
+    arms: activeArms,
+    summary,
+    stats,
+    ...armGrades,
   }
 
   console.log(JSON.stringify(report, null, 2))

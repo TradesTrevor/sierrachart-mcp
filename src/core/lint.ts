@@ -65,6 +65,8 @@ export function lintStudySource(
 
   // Header-adaptive facts
   const hmsTimeDefined = Boolean(index.defines['HMS_TIME'])
+  const sScStruct = index.structs['s_sc']
+  const hasFreeDllField = sScStruct ? sScStruct.members.some((m) => m.name === 'FreeDLL') : true
   const v2StatsStruct =
     index.structs['n_ACSIL::s_TradeStatistics'] ??
     Object.values(index.structs).find((s) => s.name === 's_TradeStatistics')
@@ -118,6 +120,30 @@ export function lintStudySource(
         message: 'HMS_TIME(...) is not defined in your local Sierra Chart headers (removed in 2980+).',
         fix: 'Replace HMS_TIME(h, m, s) with SCDateTime::HMSToTime(h, m, s).',
         headerEvidence: `HMS_TIME absent from local headers (appVersion=${index.appVersion ?? 'unknown'}, scDllVersion=${index.scDllVersion ?? 'unknown'}).`,
+      })
+    }
+
+    // Rule 2b: Unqualified HMSToTime(...) (C3861: must be SCDateTime::HMSToTime)
+    if (/(?<![A-Za-z0-9_:.>])HMSToTime\s*\(/.test(code) && !/\bSCDateTime::HMSToTime\s*\(/.test(code)) {
+      push({
+        rule: 'unqualified-hms-to-time',
+        severity: 'error',
+        line: lineNo,
+        message: 'HMSToTime(...) is a static member of SCDateTime and fails with C3861 when called unqualified.',
+        fix: 'Qualify the call as SCDateTime::HMSToTime(h, m, s).',
+        headerEvidence: 'scdatetime.h declares static int SCDateTime::HMSToTime(int Hour, int Minute, int Second).',
+      })
+    }
+
+    // Rule 2c: Removed sc.FreeDLL member in modern Sierra headers
+    if (!hasFreeDllField && /\bsc\.FreeDLL\b/.test(code)) {
+      push({
+        rule: 'removed-freedll-member',
+        severity: 'error',
+        line: lineNo,
+        message: 'sc.FreeDLL is not a member of s_sc in your local Sierra Chart headers (removed in modern builds).',
+        fix: 'Remove `sc.FreeDLL = ...;` from sc.SetDefaults.',
+        headerEvidence: `FreeDLL absent from s_sc in local headers (appVersion=${index.appVersion ?? 'unknown'}).`,
       })
     }
 
