@@ -89,7 +89,7 @@ jobs:
       - name: Publish tarball to npm via OIDC Trusted Publishing
         run: |
           TGZ=$(ls release-artifacts/*.tgz)
-          npm publish "$TGZ" --provenance --access public
+          npm publish "./$TGZ" --provenance --access public
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
