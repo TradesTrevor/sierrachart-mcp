@@ -301,14 +301,21 @@ function preprocessForDirectiveScan(sourceText: string): Array<{ lineNo: number;
   })
 }
 
+function normalizeCompilerPathKey(filePath: string): string {
+  if (/^[A-Za-z]:[\\/]/.test(filePath)) {
+    return path.win32.resolve(filePath).toLowerCase()
+  }
+  return normalizePathKey(filePath)
+}
+
 function normalizeAllowedRoots(roots: string[]): string[] {
   const out: string[] = []
   for (const r of roots) {
     if (!r) continue
     try {
-      out.push(normalizePathKey(fs.realpathSync(r)))
+      out.push(normalizeCompilerPathKey(fs.realpathSync(r)))
     } catch {
-      out.push(normalizePathKey(r))
+      out.push(normalizeCompilerPathKey(r))
     }
   }
   return out
@@ -317,11 +324,11 @@ function normalizeAllowedRoots(roots: string[]): string[] {
 function isResolvedPathAllowed(filePath: string, normalizedRoots: string[]): boolean {
   let key: string
   try {
-    key = normalizePathKey(fs.realpathSync(filePath))
+    key = normalizeCompilerPathKey(fs.realpathSync(filePath))
   } catch {
-    key = normalizePathKey(filePath)
+    key = normalizeCompilerPathKey(filePath)
   }
-  const sep = path.sep
+  const sep = /^[a-z]:\\/.test(key) ? '\\' : path.sep
   return normalizedRoots.some((root) => key === root || key.startsWith(root.endsWith(sep) ? root : root + sep))
 }
 
