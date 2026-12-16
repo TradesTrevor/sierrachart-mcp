@@ -1,9 +1,11 @@
 import { execFile, spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { isUnsafeWindowsPath, normalizePathKey, readFileSafe, validateAndResolvePath } from './paths.js'
+import { lookupAcsil, type HeaderIndex } from './headers.js'
+import { isUnsafeWindowsPath, normalizePathKey, readFileSafe, validateAndResolvePath, writeFileAtomic } from './paths.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -66,6 +68,7 @@ export interface CompilerDiagnostic {
   severity: 'error' | 'warning' | 'fatal' | 'note'
   code: string
   message: string
+  suggestion?: string
 }
 
 export interface CompileResult {
@@ -74,7 +77,9 @@ export interface CompileResult {
   file: string
   exitCode: number
   durationMs: number
+  envCached: boolean
   outputPath: string | null
+  mapPath?: string | null
   errorCount: number
   warningCount: number
   diagnostics: CompilerDiagnostic[]
@@ -166,25 +171,324 @@ interface CapturedMsvcEnv {
   env: Record<string, string>
   clPath: string
   includeDirs: string[]
+  fromDiskCache: boolean
 }
 
+interface DiskMsvcEnvCache {
+  schemaVersion: number
+  vcvarsallPath: string
+  vcvarsallSha256: string
+  installRoot: string
+  clPath: string
+  clMtimeMs: number
+  pathEntries: string[]
+  toolchainEnv: Record<string, string>
+}
+
+const MSVC_ENV_CACHE_SCHEMA = 2
 let cachedEnvPromise: Promise<CapturedMsvcEnv> | null = null
+let envServedOnce = false
+
+const ALLOWED_MSVC_ENV_KEYS = new Set([
+  'INCLUDE',
+  'LIB',
+  'LIBPATH',
+  'EXTERNAL_INCLUDE',
+  'VCTOOLSINSTALLDIR',
+  'VCTOOLSREDISTDIR',
+  'VCTOOLSVERSION',
+  'VCINSTALLDIR',
+  'VCIDEINSTALLDIR',
+  'VSINSTALLDIR',
+  'WINDOWSSDKDIR',
+  'WINDOWSSDKVERSION',
+  'WINDOWSSDKLIBVERSION',
+  'WINDOWSSDKBINPATH',
+  'WINDOWSSDKVERBINPATH',
+  'UNIVERSALCRTSDKDIR',
+  'UCRTVERSION',
+  'PLATFORM',
+  'VSCMD_ARG_TGT_ARCH',
+  'VSCMD_ARG_HOST_ARCH',
+  'VSCMD_VER',
+  'DEVENVDIR',
+  'EXTENSIONSDKDIR',
+  'NETFXSDKDIR',
+])
+
+const FORBIDDEN_COMPILER_ENV_KEYS = new Set(['CL', '_CL_', 'LINK', '_LINK_'])
+
+const SAFE_LIVE_BASE_ENV_KEYS = [
+  'SystemRoot',
+  'WINDIR',
+  'ComSpec',
+  'TEMP',
+  'TMP',
+  'OS',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'PROCESSOR_IDENTIFIER',
+  'SystemDrive',
+  'PATHEXT',
+]
+
+function getAllowedToolchainParents(installRoot: string): string[] {
+  const parents = [
+    installRoot,
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Windows Kits'),
+    path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Windows Kits'),
+  ]
+  const resolved: string[] = []
+  for (const p of parents) {
+    try {
+      resolved.push(fs.realpathSync(p))
+    } catch {
+      resolved.push(path.resolve(p))
+    }
+  }
+  return resolved
+}
+
+function isPathInsideAnyDir(targetPath: string, roots: string[]): boolean {
+  let targetKey: string
+  try {
+    targetKey = normalizePathKey(fs.realpathSync(targetPath))
+  } catch {
+    targetKey = normalizePathKey(targetPath)
+  }
+  const sep = path.sep
+  return roots.some((r) => {
+    const rk = normalizePathKey(r)
+    return targetKey === rk || targetKey.startsWith(rk.endsWith(sep) ? rk : rk + sep)
+  })
+}
+
+export function extractAllowlistedMsvcEnv(
+  rawEnv: Record<string, string>,
+  installRoot: string
+): { toolchainEnv: Record<string, string>; pathEntries: string[] } {
+  const allowedParents = getAllowedToolchainParents(installRoot)
+  const toolchainEnv: Record<string, string> = {}
+  let rawPath = ''
+
+  const DIR_LIST_KEYS = new Set(['INCLUDE', 'LIB', 'EXTERNAL_INCLUDE', 'LIBPATH'])
+  for (const [k, v] of Object.entries(rawEnv)) {
+    const up = k.toUpperCase()
+    if (FORBIDDEN_COMPILER_ENV_KEYS.has(up)) continue
+    if (up === 'PATH') {
+      rawPath = v
+      continue
+    }
+    if (ALLOWED_MSVC_ENV_KEYS.has(up)) {
+      if (DIR_LIST_KEYS.has(up)) {
+        const filtered = v
+          .split(';')
+          .map((s) => s.trim())
+          .filter((s) => Boolean(s) && fs.existsSync(s) && isPathInsideAnyDir(s, allowedParents))
+        if (filtered.length > 0) toolchainEnv[up] = filtered.join(';')
+      } else {
+        toolchainEnv[up] = v
+      }
+    }
+  }
+
+  const pathEntries: string[] = []
+  const seen = new Set<string>()
+  for (const entry of rawPath.split(';')) {
+    const trimmed = entry.trim()
+    if (!trimmed) continue
+    if (!isPathInsideAnyDir(trimmed, allowedParents)) continue
+    const key = normalizePathKey(trimmed)
+    if (seen.has(key)) continue
+    seen.add(key)
+    pathEntries.push(trimmed)
+  }
+
+  return { toolchainEnv, pathEntries }
+}
+
+export function assembleSafeCompilerEnv(
+  toolchainEnv: Record<string, string>,
+  pathEntries: string[]
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const k of SAFE_LIVE_BASE_ENV_KEYS) {
+    const v = process.env[k]
+    if (typeof v === 'string' && v.length > 0) {
+      env[k] = v
+    }
+  }
+  for (const [k, v] of Object.entries(toolchainEnv)) {
+    const up = k.toUpperCase()
+    if (FORBIDDEN_COMPILER_ENV_KEYS.has(up)) continue
+    if (!ALLOWED_MSVC_ENV_KEYS.has(up)) continue
+    env[up] = v
+  }
+  const sysRoot = process.env['SystemRoot'] || 'C:\\Windows'
+  const basePath = [path.join(sysRoot, 'System32'), sysRoot]
+  env['PATH'] = [...pathEntries, ...basePath].join(';')
+  return env
+}
+
+function getMsvcEnvCachePath(cacheDir: string, vcvarsallSha256: string): string {
+  return path.join(cacheDir, 'cache', `msvc-env-${vcvarsallSha256.slice(0, 12)}.json`)
+}
+
+export function tryLoadMsvcEnvDiskCache(
+  cacheDir: string,
+  vcvarsallPath: string,
+  vcvarsallSha256: string,
+  installRoot: string
+): CapturedMsvcEnv | null {
+  const cacheFile = getMsvcEnvCachePath(cacheDir, vcvarsallSha256)
+  try {
+    if (!fs.existsSync(cacheFile)) return null
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as Partial<DiskMsvcEnvCache>
+    if (parsed.schemaVersion !== MSVC_ENV_CACHE_SCHEMA) {
+      // Remove legacy schema-1 cache files that may contain unfiltered env vars
+      try {
+        fs.unlinkSync(cacheFile)
+      } catch {
+        // ignore unlink error
+      }
+      return null
+    }
+    if (
+      parsed.vcvarsallPath !== vcvarsallPath ||
+      parsed.vcvarsallSha256 !== vcvarsallSha256 ||
+      !parsed.clPath ||
+      !parsed.toolchainEnv ||
+      typeof parsed.toolchainEnv !== 'object' ||
+      !Array.isArray(parsed.pathEntries)
+    ) {
+      return null
+    }
+
+    const allowedParents = getAllowedToolchainParents(installRoot)
+
+    // Security: resolve realpath of clPath, require exact basename cl.exe inside installRoot, and verify mtime
+    const realClPath = fs.realpathSync(parsed.clPath)
+    if (path.basename(realClPath).toLowerCase() !== 'cl.exe') return null
+    if (!isPathInsideAnyDir(realClPath, [allowedParents[0]!])) return null
+    const clStat = fs.statSync(realClPath)
+    if (Math.floor(clStat.mtimeMs) !== parsed.clMtimeMs) return null
+
+    // Security: validate every cached toolchain key is strictly allowlisted (never CL/_CL_/LINK/_LINK_ or secrets)
+    const cleanToolchain: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed.toolchainEnv)) {
+      const up = k.toUpperCase()
+      if (FORBIDDEN_COMPILER_ENV_KEYS.has(up) || !ALLOWED_MSVC_ENV_KEYS.has(up) || typeof v !== 'string') {
+        return null
+      }
+      cleanToolchain[up] = v
+    }
+
+    // Security: validate every PATH entry exists and resolves inside VS installRoot or Windows Kits
+    const validPathEntries: string[] = []
+    for (const p of parsed.pathEntries) {
+      if (typeof p !== 'string' || !p.trim()) return null
+      if (!fs.existsSync(p) || !isPathInsideAnyDir(p, allowedParents)) return null
+      validPathEntries.push(p)
+    }
+
+    // Security: rebuild includeDirs directly from cached INCLUDE and verify every directory exists & stays inside allowedParents
+    const includeVar = cleanToolchain['INCLUDE'] || ''
+    const includeDirs = includeVar
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (includeDirs.length === 0) return null
+    for (const d of includeDirs) {
+      if (!fs.existsSync(d) || !isPathInsideAnyDir(d, allowedParents)) return null
+    }
+
+    // Validate LIB, EXTERNAL_INCLUDE, and LIBPATH directories also stay inside allowedParents
+    const libVar = cleanToolchain['LIB'] || ''
+    const libDirs = libVar
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (libDirs.length === 0) return null
+    for (const d of libDirs) {
+      if (!fs.existsSync(d) || !isPathInsideAnyDir(d, allowedParents)) return null
+    }
+    for (const optKey of ['EXTERNAL_INCLUDE', 'LIBPATH'] as const) {
+      const optVal = cleanToolchain[optKey] || ''
+      for (const d of optVal.split(';').map((s) => s.trim()).filter(Boolean)) {
+        if (!fs.existsSync(d) || !isPathInsideAnyDir(d, allowedParents)) return null
+      }
+    }
+
+    const env = assembleSafeCompilerEnv(cleanToolchain, validPathEntries)
+    return {
+      env,
+      clPath: realClPath,
+      includeDirs,
+      fromDiskCache: true,
+    }
+  } catch {
+    return null
+  }
+}
+
+function invalidateMsvcEnvCache(cacheDir?: string): void {
+  cachedEnvPromise = null
+  envServedOnce = false
+  if (!cacheDir) return
+  try {
+    const dir = path.join(cacheDir, 'cache')
+    if (!fs.existsSync(dir)) return
+    for (const entry of fs.readdirSync(dir)) {
+      if (/^msvc-env-[0-9a-f]+\.json$/i.test(entry)) {
+        try {
+          fs.unlinkSync(path.join(dir, entry))
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
 
 /**
- * Capture vcvarsall.bat amd64 environment ONCE with ZERO user-supplied input.
+ * Capture vcvarsall.bat amd64 environment ONCE with ZERO user-supplied input,
+ * with verified per-user disk caching of allowlisted MSVC toolchain vars only (no shell secrets,
+ * no CL/_CL_/LINK/_LINK_), keyed by vcvarsall SHA-256 + cl.exe mtime + installRoot.
  * Subsequent cl.exe invocations use execFile(clPath, args, { shell: false, env }).
  */
-async function getMsvcEnv(): Promise<CapturedMsvcEnv> {
-  if (cachedEnvPromise) return cachedEnvPromise
+async function getMsvcEnv(cacheDir?: string, forceRefresh = false): Promise<CapturedMsvcEnv> {
+  if (forceRefresh) {
+    invalidateMsvcEnvCache(cacheDir)
+  }
+  if (cachedEnvPromise) {
+    const res = await cachedEnvPromise
+    return envServedOnce ? { ...res, fromDiskCache: true } : res
+  }
 
   cachedEnvPromise = (async () => {
     const tc = await discoverMsvcToolchain()
-    if (!tc.available || !tc.vcvarsallPath) {
+    if (!tc.available || !tc.vcvarsallPath || !tc.installRoot) {
       throw new Error(tc.note)
     }
 
     if (/["%^&|<>!\r\n]/.test(tc.vcvarsallPath)) {
       throw new Error('Unexpected characters in vcvarsall.bat path.')
+    }
+
+    const vcvarsallSha256 = crypto
+      .createHash('sha256')
+      .update(tc.vcvarsallPath + '\n')
+      .update(fs.readFileSync(tc.vcvarsallPath))
+      .digest('hex')
+
+    if (cacheDir && !forceRefresh) {
+      const hit = tryLoadMsvcEnvDiskCache(cacheDir, tc.vcvarsallPath, vcvarsallSha256, tc.installRoot)
+      if (hit) {
+        envServedOnce = true
+        return hit
+      }
     }
 
     const marker = '__SIERRACHART_MCP_ENV_BEGIN__'
@@ -196,35 +500,56 @@ async function getMsvcEnv(): Promise<CapturedMsvcEnv> {
       throw new Error('Failed to capture MSVC environment from vcvarsall.bat amd64.')
     }
     const envBlock = stdout.slice(idx + marker.length).split(/\r?\n/)
-    const env: Record<string, string> = {}
+    const rawCaptured: Record<string, string> = {}
     for (const line of envBlock) {
       const eq = line.indexOf('=')
       if (eq <= 0) continue
       const k = line.slice(0, eq)
       const v = line.slice(eq + 1)
-      env[k] = v
+      rawCaptured[k] = v
     }
 
-    const pathVar = env['Path'] || env['PATH'] || ''
+    const { toolchainEnv, pathEntries } = extractAllowlistedMsvcEnv(rawCaptured, tc.installRoot)
     let clPath = ''
-    for (const dir of pathVar.split(';')) {
-      const cand = path.join(dir.trim(), 'cl.exe')
-      if (dir.trim() && fs.existsSync(cand)) {
-        clPath = cand
+    for (const dir of pathEntries) {
+      const cand = path.join(dir, 'cl.exe')
+      if (fs.existsSync(cand)) {
+        clPath = fs.realpathSync(cand)
         break
       }
     }
     if (!clPath) {
-      throw new Error('vcvarsall.bat succeeded but cl.exe was not found in captured PATH.')
+      throw new Error('vcvarsall.bat succeeded but cl.exe was not found in allowlisted VS PATH.')
     }
 
-    const includeVar = env['INCLUDE'] || env['Include'] || ''
+    const includeVar = toolchainEnv['INCLUDE'] || ''
     const includeDirs = includeVar
       .split(';')
       .map((s) => s.trim())
       .filter(Boolean)
 
-    return { env, clPath, includeDirs }
+    if (cacheDir) {
+      try {
+        const clStat = fs.statSync(clPath)
+        const payload: DiskMsvcEnvCache = {
+          schemaVersion: MSVC_ENV_CACHE_SCHEMA,
+          vcvarsallPath: tc.vcvarsallPath,
+          vcvarsallSha256,
+          installRoot: tc.installRoot,
+          clPath,
+          clMtimeMs: Math.floor(clStat.mtimeMs),
+          pathEntries,
+          toolchainEnv,
+        }
+        writeFileAtomic(getMsvcEnvCachePath(cacheDir, vcvarsallSha256), JSON.stringify(payload))
+      } catch {
+        // non-fatal cache write failure
+      }
+    }
+
+    const env = assembleSafeCompilerEnv(toolchainEnv, pathEntries)
+    envServedOnce = true
+    return { env, clPath, includeDirs, fromDiskCache: false }
   })().catch((err) => {
     cachedEnvPromise = null
     throw err
@@ -549,6 +874,119 @@ export function parseMsvcDiagnostics(output: string, allowedDirs?: string[]): Co
   return diags
 }
 
+function editDistanceLe2(a: string, b: string): boolean {
+  if (Math.abs(a.length - b.length) > 2) return false
+  if (a === b) return true
+  const m = a.length
+  const n = b.length
+  let prev = Array.from({ length: n + 1 }, (_, i) => i)
+  for (let i = 1; i <= m; ++i) {
+    const curr = [i]
+    let rowMin = i
+    for (let j = 1; j <= n; ++j) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      const val = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost)
+      curr.push(val)
+      if (val < rowMin) rowMin = val
+    }
+    if (rowMin > 2) return false
+    prev = curr
+  }
+  return prev[n]! <= 2
+}
+
+function camelTokens(name: string): string[] {
+  return name
+    .replace(/^m_/, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3)
+}
+
+function scoreMemberSimilarity(missingName: string, candidateName: string): number {
+  const missNorm = missingName.toLowerCase().replace(/^m_/, '')
+  const candNorm = candidateName.toLowerCase().replace(/^m_/, '')
+  if (missNorm === candNorm) return 100
+  if (missNorm.length >= 4 && editDistanceLe2(missNorm, candNorm)) return 80
+  const missToks = new Set(camelTokens(missingName))
+  const candToks = new Set(camelTokens(candidateName))
+  let overlap = 0
+  for (const t of candToks) {
+    if (missToks.has(t)) overlap += 1
+  }
+  return overlap >= 2 ? 20 + overlap * 10 : 0
+}
+
+/**
+ * Enrich MSVC C2039 / C2065 / C3861 / C2664 errors with instant <2ms local HeaderIndex suggestions
+ * so an AI agent fixes typos/namespaces in one turn without extra lookup round-trips.
+ */
+export function enrichMsvcDiagnostics(diagnostics: CompilerDiagnostic[], index?: HeaderIndex): CompilerDiagnostic[] {
+  if (!index) return diagnostics
+  return diagnostics.map((d) => {
+    if (d.severity !== 'error' && d.severity !== 'fatal') return d
+    // C2065 / C3861: undeclared identifier / identifier not found -> exact case-insensitive match ONLY
+    if (d.code === 'C2065' || d.code === 'C3861') {
+      const m = /'([A-Za-z_]\w*)'/.exec(d.message)
+      if (m && m[1]) {
+        const res = lookupAcsil(index, m[1], { limit: 5 })
+        const exact = res.matches.find((x) => x.name.toLowerCase() === m[1]!.toLowerCase())
+        if (exact) {
+          const qual = exact.parentPath ? `${exact.parentPath}::${exact.name}` : exact.name
+          return { ...d, suggestion: `Local header match: ${qual} (${exact.file}:${exact.line}) -> ${exact.signature}` }
+        }
+      }
+    }
+    // C2039: '<member>': is not a member of '<struct>'
+    if (d.code === 'C2039') {
+      const m = /'([A-Za-z_]\w*)': is not a member of '([^']+)'/.exec(d.message)
+      if (m && m[1] && m[2]) {
+        const missingName = m[1]
+        const structName = m[2]
+        const st =
+          index.structs[structName] ??
+          Object.values(index.structs).find((s) => s.name === structName || s.qualifiedName === structName)
+        if (st) {
+          const near = st.members
+            .map((mem) => ({ name: mem.name, score: scoreMemberSimilarity(missingName, mem.name) }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 4)
+            .map((x) => x.name)
+          if (near.length > 0) {
+            return { ...d, suggestion: `Similar members on ${st.qualifiedName}: ${near.join(', ')}` }
+          }
+        }
+        // Also check if exact symbol exists on another struct (e.g., TotalFlatToFlatTrades on n_ACSIL::s_TradeStatistics)
+        const elsewhere = lookupAcsil(index, missingName, { limit: 5 }).matches.find(
+          (x) => x.name.toLowerCase() === missingName.toLowerCase() && Boolean(x.parentPath)
+        )
+        if (elsewhere && elsewhere.parentPath) {
+          return { ...d, suggestion: `'${missingName}' exists on ${elsewhere.parentPath} (${elsewhere.file}:${elsewhere.line})` }
+        }
+      }
+    }
+    // C2664: argument type mismatch (e.g., s_ACSTradeStatistics vs n_ACSIL::s_TradeStatistics)
+    if (d.code === 'C2664') {
+      const m = /to '([^']+)'/.exec(d.message)
+      if (m && m[1]) {
+        const cleanType = m[1].replace(/const\s+|&|\*/g, '').trim()
+        const st =
+          index.structs[cleanType] ??
+          Object.values(index.structs).find((s) => s.qualifiedName === cleanType || s.name === cleanType)
+        if (st) {
+          return {
+            ...d,
+            suggestion: `Expected type ${st.qualifiedName} (${st.file}:${st.startLine}-${st.endLine}); use lookup_acsil("${st.name}") for exact members.`,
+          }
+        }
+      }
+    }
+    return d
+  })
+}
+
 export async function compileCheckStudy(options: {
   filePath: string
   acsSourceDir: string
@@ -558,6 +996,8 @@ export async function compileCheckStudy(options: {
   mode: 'syntax' | 'object' | 'dll'
   allowDllWrite?: boolean
   warningLevel?: 3 | 4
+  headerIndex?: HeaderIndex
+  _retriedFreshEnv?: boolean
 }): Promise<CompileResult> {
   const allowedRoots = [options.acsSourceDir, ...options.extraRoots]
   const resolved = validateAndResolvePath(options.filePath, {
@@ -577,7 +1017,7 @@ export async function compileCheckStudy(options: {
     throw new Error(`Security pre-scan rejected file before compiling:\n- ${directiveViolations.join('\n- ')}`)
   }
 
-  const { env, clPath, includeDirs } = await getMsvcEnv()
+  const { env, clPath, includeDirs, fromDiskCache } = await getMsvcEnv(options.cacheDir, Boolean(options._retriedFreshEnv))
   const wLevel = options.warningLevel === 4 ? '/W4' : '/W3'
   const baseName = path.basename(resolved, path.extname(resolved))
 
@@ -608,6 +1048,7 @@ export async function compileCheckStudy(options: {
   ]
 
   let outputPath: string | null = null
+  let mapPath: string | null = null
 
   if (options.mode === 'syntax') {
     args.push('/Zs', resolved)
@@ -615,9 +1056,13 @@ export async function compileCheckStudy(options: {
     outputPath = path.join(tempDir, `${baseName}.obj`)
     args.push('/c', `/Fo${outputPath}`, resolved)
   } else {
-    const targetDir = options.allowDllWrite ? options.dataDir : path.join(options.cacheDir, 'build')
+    const stagingDir = path.join(options.cacheDir, 'build')
+    fs.mkdirSync(stagingDir, { recursive: true })
+    const targetDir = options.allowDllWrite ? options.dataDir : stagingDir
     fs.mkdirSync(targetDir, { recursive: true })
     outputPath = path.join(targetDir, `${baseName}_64.dll`)
+    // Emit a .map file in staging so inspect_logs(source="crash") can resolve crash offsets to function names
+    mapPath = path.join(stagingDir, `${baseName}_64.map`)
     args.push(
       '/O2',
       '/MT',
@@ -628,6 +1073,7 @@ export async function compileCheckStudy(options: {
       '/link',
       'gdi32.lib',
       'user32.lib',
+      `/MAP:${mapPath}`,
       `/IMPLIB:${path.join(tempDir, `${baseName}.lib`)}`,
       `/PDB:${path.join(tempDir, `${baseName}.pdb`)}`
     )
@@ -640,8 +1086,13 @@ export async function compileCheckStudy(options: {
   // Strictly scoped dependency allowlist for Layer 2A (/showIncludes) & Layer 2B (/sourceDependencies)
   const allowedDepDirs = [path.dirname(resolved), ...allowedRoots, ...includeDirs]
   const normalizedAllowed = normalizeAllowedRoots(allowedDepDirs)
-  // Layer 3 output allowlist also permits the ephemeral tempDir and exact outputPath emitted by LINK.exe
-  const allowedOutputDirs = [...allowedDepDirs, tempDir, ...(outputPath ? [outputPath] : [])]
+  // Layer 3 output allowlist also permits the ephemeral tempDir, exact outputPath, and staging mapPath emitted by LINK.exe
+  const allowedOutputDirs = [
+    ...allowedDepDirs,
+    tempDir,
+    ...(outputPath ? [outputPath] : []),
+    ...(mapPath ? [mapPath] : []),
+  ]
   let manifestPresent = false
 
   try {
@@ -704,9 +1155,24 @@ export async function compileCheckStudy(options: {
   }
 
   const durationMs = Date.now() - started
-  const diagnostics = parseMsvcDiagnostics(combined, allowedOutputDirs)
+  const diagnostics = enrichMsvcDiagnostics(parseMsvcDiagnostics(combined, allowedOutputDirs), options.headerIndex)
   const errorCount = diagnostics.filter((d) => d.severity === 'error' || d.severity === 'fatal').length
   const warningCount = diagnostics.filter((d) => d.severity === 'warning').length
+
+  // If a cached MSVC env hits C1083 on a system/SDK header (e.g. after a Windows SDK upgrade),
+  // invalidate the disk cache and retry once with a fresh vcvarsall capture.
+  if (
+    fromDiskCache &&
+    !options._retriedFreshEnv &&
+    diagnostics.some((d) =>
+      d.code === 'C1083' &&
+      /Cannot open include file:\s*'(?:windows\.h|stdio\.h|stdlib\.h|string|vector|cmath|algorithm|cstdint|corecrt\.h|vcruntime\.h)'/i.test(
+        d.message
+      )
+    )
+  ) {
+    return compileCheckStudy({ ...options, _retriedFreshEnv: true })
+  }
 
   // If /sourceDependencies was not written (e.g., fatal error C1083), fail closed on rawExcerpt and
   // return only structured diagnostics whose own file path was verified inside allowed dirs
@@ -723,7 +1189,9 @@ export async function compileCheckStudy(options: {
     file: path.basename(resolved),
     exitCode,
     durationMs,
+    envCached: fromDiskCache,
     outputPath: exitCode === 0 && options.mode === 'dll' ? outputPath : null,
+    ...(exitCode === 0 && options.mode === 'dll' && mapPath && fs.existsSync(mapPath) ? { mapPath } : {}),
     errorCount,
     warningCount,
     diagnostics: diagnostics.slice(0, 60),

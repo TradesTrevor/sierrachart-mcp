@@ -1,7 +1,7 @@
 {
   "name": "sierrachart-mcp",
   "mcpName": "io.github.TradesTrevor/sierrachart-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local, version-exact MCP server, CLI, linter, and compile checker for Sierra Chart ACSIL C++ development across all AI agents.",
   "license": "MIT",
   "type": "module",

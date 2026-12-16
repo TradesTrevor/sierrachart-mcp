@@ -29,8 +29,96 @@ function inRange(lineNo: number, startLine?: number, endLine?: number): boolean 
 }
 
 /**
- * Header-adaptive static linter for Sierra Chart ACSIL C++ files.
- * Every version-sensitive rule queries the local HeaderIndex rather than hardcoded build tables.
+ * Parse inline suppression directives:
+ *   // sclint-disable rule-a, rule-b -- reason        (suppresses on the same line)
+ *   // sclint-disable-line rule-a -- reason           (alias for same line)
+ *   // sclint-disable-next-line rule-a -- reason      (suppresses on the next line)
+ * Omitting rule names suppresses all rules on that line.
+ */
+function buildDisableMap(rawLines: string[]): Map<number, Set<string>> {
+  const disabled = new Map<number, Set<string>>()
+  const add = (lineNo: number, rulesRaw: string) => {
+    let set = disabled.get(lineNo)
+    if (!set) {
+      set = new Set<string>()
+      disabled.set(lineNo, set)
+    }
+    const withoutReason = rulesRaw.replace(/(?:^|\s)--.*$/, '').trim()
+    const items = withoutReason
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (items.length === 0) set.add('*')
+    else for (const r of items) set.add(r)
+  }
+
+  for (let i = 0; i < rawLines.length; ++i) {
+    const lineNo = i + 1
+    const raw = rawLines[i]!
+    const nextM = /\/\/\s*sclint-disable-next-line(?:\s+(.*))?$/i.exec(raw)
+    if (nextM) {
+      add(lineNo + 1, nextM[1] ?? '')
+      continue
+    }
+    const sameM = /\/\/\s*sclint-disable(?:-line)?(?:\s+(.*))?$/i.exec(raw)
+    if (sameM) {
+      add(lineNo, sameM[1] ?? '')
+    }
+  }
+  return disabled
+}
+
+/**
+ * Replace string and char literal contents with spaces so brace counting is never
+ * skewed by `"{"` or `'}'` inside literals.
+ */
+function stripStringAndCharLiterals(code: string): string {
+  let out = ''
+  let inDouble = false
+  let inSingle = false
+  for (let i = 0; i < code.length; ++i) {
+    const ch = code[i]!
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < code.length) {
+        out += '  '
+        i += 1
+      } else if (ch === '"') {
+        inDouble = false
+        out += '"'
+      } else {
+        out += ' '
+      }
+      continue
+    }
+    if (inSingle) {
+      if (ch === '\\' && i + 1 < code.length) {
+        out += '  '
+        i += 1
+      } else if (ch === '\'') {
+        inSingle = false
+        out += '\''
+      } else {
+        out += ' '
+      }
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      out += '"'
+    } else if (ch === '\'') {
+      inSingle = true
+      out += '\''
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+/**
+ * Header-adaptive & runtime-hazard static linter for Sierra Chart ACSIL C++ files (23 rules).
+ * Version-sensitive rules query local HeaderIndex rather than hardcoded build tables.
+ * Runtime-hazard rules catch silent runtime bugs that compile cleanly with 0 MSVC errors.
  */
 export function lintStudySource(
   fileName: string,
@@ -42,6 +130,7 @@ export function lintStudySource(
   const startLine = options?.startLine
   const endLine = options?.endLine
   const findings: LintFinding[] = []
+  const disableMap = buildDisableMap(rawLines)
 
   // Strip comments string-safely across the entire file first so // /* or "/*" never corrupt scanning
   const commentState = { inBlock: false }
@@ -49,7 +138,10 @@ export function lintStudySource(
   const strippedAll = codeLines.join('\n')
 
   const push = (f: LintFinding) => {
-    if (inRange(f.line, startLine, endLine)) findings.push(f)
+    if (!inRange(f.line, startLine, endLine)) return
+    const sup = disableMap.get(f.line)
+    if (sup && (sup.has('*') || sup.has(f.rule))) return
+    findings.push(f)
   }
 
   // Track whether NOMINMAX is defined before #include "sierrachart.h"
@@ -75,13 +167,39 @@ export function lintStudySource(
     : false
   const isDoubleArrays = (index.chartArrayDataType ?? '').toLowerCase().includes('double')
 
-  // Compute whole-file signals on comment-stripped text so commented-out lines cannot silence rules
+  // Whole-file signals on comment-stripped text so commented-out lines cannot silence rules
   const hasMaintainTradeStats = /\bMaintainTradeStatisticsAndTradesData\s*=\s*(?:1|true)\b/.test(strippedAll)
   const hasLastCallCleanup = /\bLastCallToFunction\b/.test(strippedAll)
   const hasGdiReset = /p_GDIFunction\s*=\s*(?:nullptr|NULL|0)\b/.test(strippedAll)
   const hasDeleteCall = /\bdelete\b/.test(strippedAll)
   const usesV2TradeStats = /\bGetTradeStatisticsForSymbolV2\b|\bn_ACSIL::s_TradeStatistics\b/.test(strippedAll)
   const usesLegacyTradeStats = /\bs_ACSTradeStatistics\b/.test(strippedAll)
+  const hasRecalcGuard = /\bIsFullRecalculation\b|\bDownloadingHistoricalData\b/.test(strippedAll)
+  const hasLiveBarGuard =
+    hasRecalcGuard ||
+    /\bGetBarHasClosedStatus\b|\bsc\.Index\s*==\s*sc\.ArraySize\s*-\s*1\b|\bUpdateStartIndex\b/.test(strippedAll)
+  const hasIndexWarmupGuard =
+    /\bsc\.Index\s*(?:<|<=|>=|>|==)\s*(?:\d+|[A-Za-z_]\w*)\b|\bstd::max\s*\)\s*\(\s*0\s*,\s*sc\.Index\b/.test(
+      strippedAll
+    )
+  const hasTimeThrottle =
+    /\bGetCurrentDateTime\b|\bCurrentSystemDateTime\b|\bGetPersistentInt\b|\bGetPersistentDouble\b|\bSeconds\b|\bElapsed\b/.test(
+      strippedAll
+    )
+
+  // Per-function SCString variable tracking (prevents cross-function false positives for scstring-variadic-format)
+  const fnScStringVars = new Set<string>()
+  let fileBraceDepth = 0
+
+  // Track SCSFExport function brace scope (for mutable-static-state)
+  let inStudyFn = false
+  let studyBraceDepth = 0
+  let pendingStudyFn = false
+
+  // Track SetDefaults / LastCallToFunction one-shot blocks (for alert-or-log-without-recalc-guard)
+  let pendingOneShotBlock = false
+  let inOneShotBlock = false
+  let oneShotBraceDepth = 0
 
   // Track brace-scoped for/while loops cleanly (avoid sticking true on braceless single-line loops)
   let pendingLoopHeader = false
@@ -95,6 +213,73 @@ export function lintStudySource(
     const code = codeLines[i]!
     const trimmed = code.trim()
     if (!trimmed) continue
+
+    const braceSafeCode = stripStringAndCharLiterals(code)
+
+    // Track overall file brace depth to scope SCString declarations per function
+    const prevFileDepth = fileBraceDepth
+    for (const ch of braceSafeCode) {
+      if (ch === '{') fileBraceDepth += 1
+      else if (ch === '}') fileBraceDepth = Math.max(0, fileBraceDepth - 1)
+    }
+    if (prevFileDepth === 0 && fileBraceDepth > 0) {
+      fnScStringVars.clear()
+    }
+    // Collect SCString declarations inside the current function (excluding function prototypes & const char* vars)
+    const scStrDeclRe = /\b(?:const\s+)?SCString\s*(?:&\s*)?([A-Za-z_]\w*)\b(?![\s*&]*\()/g
+    for (const sm of braceSafeCode.matchAll(scStrDeclRe)) {
+      if (sm[1]) fnScStringVars.add(sm[1])
+    }
+    // If a variable of another type shadows the name inside the same function, remove it from fnScStringVars
+    const otherTypeDeclRe = /\b(?:const\s+)?(?:char\s*\*|std::string|int|double|float|bool)\s+([A-Za-z_]\w*)\b/g
+    for (const om of braceSafeCode.matchAll(otherTypeDeclRe)) {
+      if (om[1]) fnScStringVars.delete(om[1])
+    }
+
+    // Track whether we are inside an SCSFExport study function body
+    if (/\bSCSFExport\s+scsf_[A-Za-z_]\w*\s*\(/.test(braceSafeCode) && !trimmed.endsWith(';')) {
+      pendingStudyFn = true
+    }
+    if (pendingStudyFn || inStudyFn) {
+      for (const ch of braceSafeCode) {
+        if (ch === '{') {
+          if (pendingStudyFn) {
+            inStudyFn = true
+            pendingStudyFn = false
+          }
+          studyBraceDepth += 1
+        } else if (ch === '}' && inStudyFn) {
+          studyBraceDepth -= 1
+          if (studyBraceDepth <= 0) {
+            inStudyFn = false
+            studyBraceDepth = 0
+          }
+        }
+      }
+    }
+
+    // Track if (sc.SetDefaults) / if (sc.LastCallToFunction) one-shot blocks
+    const isOneShotCond = /\bif\s*\([^)]*\b(?:sc\.SetDefaults|sc\.LastCallToFunction)\b/.test(braceSafeCode)
+    if (isOneShotCond && !inOneShotBlock) {
+      pendingOneShotBlock = true
+    }
+    let sawOneShotOpenBrace = false
+    if (pendingOneShotBlock || inOneShotBlock) {
+      for (const ch of braceSafeCode) {
+        if (ch === '{') {
+          sawOneShotOpenBrace = true
+          inOneShotBlock = true
+          pendingOneShotBlock = false
+          oneShotBraceDepth += 1
+        } else if (ch === '}' && inOneShotBlock) {
+          oneShotBraceDepth -= 1
+          if (oneShotBraceDepth <= 0) {
+            inOneShotBlock = false
+            oneShotBraceDepth = 0
+          }
+        }
+      }
+    }
 
     // Rule 1: Bare std::max( / std::min( collides with Windows.h min/max macros from scstructures.h
     if (!hasNoMinMax) {
@@ -123,7 +308,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 2b: Unqualified HMSToTime(...) (C3861: must be SCDateTime::HMSToTime)
+    // Rule 3: Unqualified HMSToTime(...) (C3861: must be SCDateTime::HMSToTime)
     if (/(?<![A-Za-z0-9_:.>])HMSToTime\s*\(/.test(code) && !/\bSCDateTime::HMSToTime\s*\(/.test(code)) {
       push({
         rule: 'unqualified-hms-to-time',
@@ -135,7 +320,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 2c: Removed sc.FreeDLL member in modern Sierra headers
+    // Rule 4: Removed sc.FreeDLL member in modern Sierra headers
     if (!hasFreeDllField && /\bsc\.FreeDLL\b/.test(code)) {
       push({
         rule: 'removed-freedll-member',
@@ -147,7 +332,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 3: Legacy s_ACSTradeStatistics fields used with V2 s_TradeStatistics (skip if file explicitly uses legacy struct)
+    // Rule 5: Legacy s_ACSTradeStatistics fields used with V2 s_TradeStatistics
     if (usesV2TradeStats && !usesLegacyTradeStats && !v2HasTotalWinning && /\.(?:TotalWinningTrades|TotalLosingTrades)\b/.test(code)) {
       push({
         rule: 'legacy-trade-stats-fields',
@@ -161,7 +346,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 4: GetTradeStatisticsForSymbolV2 without MaintainTradeStatisticsAndTradesData = 1
+    // Rule 6: GetTradeStatisticsForSymbolV2 without MaintainTradeStatisticsAndTradesData = 1
     if (/\bGetTradeStatisticsForSymbolV2\s*\(/.test(code) && !hasMaintainTradeStats) {
       push({
         rule: 'missing-maintain-trade-stats',
@@ -173,7 +358,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 5: GDI callback assigned without teardown on HideStudy / LastCallToFunction
+    // Rule 7: GDI callback assigned without teardown on HideStudy / LastCallToFunction
     if (/sc\.p_GDIFunction\s*=\s*(?!nullptr|NULL|0\b)[A-Za-z_]\w*/.test(code) && (!hasLastCallCleanup || !hasGdiReset)) {
       push({
         rule: 'missing-gdi-teardown',
@@ -184,14 +369,14 @@ export function lintStudySource(
       })
     }
 
-    // Rule 6: GDI SetTextFont inside a loop / GetTextSizeWithFont mismatch
-    const isLoopStart = /\b(?:for|while)\s*\(/.test(code)
+    // Rule 8: GDI SetTextFont inside a loop / GetTextSizeWithFont mismatch
+    const isLoopStart = /\b(?:for|while)\s*\(/.test(braceSafeCode)
     if (isLoopStart && !inBraceLoop) {
       pendingLoopHeader = true
     }
     let sawOpenBrace = false
     if (pendingLoopHeader || inBraceLoop) {
-      for (const ch of code) {
+      for (const ch of braceSafeCode) {
         if (ch === '{') {
           sawOpenBrace = true
           inBraceLoop = true
@@ -214,7 +399,6 @@ export function lintStudySource(
           fix: 'Set a single font once before measuring/drawing, or use one consistent font per pass and measure with GetTextSize/GetTextHeight on the live HDC.',
         })
       }
-      // If a braceless single-statement loop finished on this line (ends with ; and no {), clear pendingLoopHeader
       if (pendingLoopHeader && !sawOpenBrace && !isLoopStart && trimmed.endsWith(';')) {
         pendingLoopHeader = false
       }
@@ -225,7 +409,7 @@ export function lintStudySource(
       measuredBeforeSetFontLines.push(lineNo)
     }
 
-    // Rule 7: Non-ASCII characters inside string literals passed to GDI/UseTool text (comment-stripped)
+    // Rule 9: Non-ASCII characters inside string literals passed to GDI/UseTool text (comment-stripped)
     if (/(?:\.Text\s*[.=]|DrawTextAt\s*\(|Format\s*\()/.test(code) && /"[^"]*[^\x20-\x7E][^"]*"/.test(code)) {
       push({
         rule: 'non-ascii-gdi-text',
@@ -236,7 +420,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 8: GetBarHasClosedStatus(sc.ArraySize - 1) == BHCS_BAR_HAS_CLOSED (always false!)
+    // Rule 10: GetBarHasClosedStatus(sc.ArraySize - 1) == BHCS_BAR_HAS_CLOSED (always false!)
     if (/GetBarHasClosedStatus\s*\([^)]*(?:ArraySize\s*-\s*1|LastIndex|LastIdx)\s*\)\s*==\s*BHCS_BAR_HAS_CLOSED/.test(code)) {
       push({
         rule: 'bhcs-closed-on-last-bar',
@@ -248,7 +432,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 9: SetPersistentPointer with `new` without delete / LastCallToFunction cleanup
+    // Rule 11: SetPersistentPointer with `new` without delete / LastCallToFunction cleanup
     if (/SetPersistentPointer\s*\([^)]*\bnew\b/.test(code) && (!hasLastCallCleanup || !hasDeleteCall)) {
       push({
         rule: 'persistent-pointer-leak',
@@ -259,7 +443,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 10: GetVolumeAtPriceDataForStudyProfile conflated with TPO letter counts
+    // Rule 12: GetVolumeAtPriceDataForStudyProfile conflated with TPO letter counts
     if (/GetVolumeAtPriceDataForStudyProfile\s*\(/.test(code) && /\b(?:tpo|singleprint|single_print)\b/i.test(strippedAll)) {
       push({
         rule: 'vap-no-tpo',
@@ -271,7 +455,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 11: Header-adaptive float narrowing on 2980+ double chart arrays
+    // Rule 13: Header-adaptive float narrowing on 2980+ double chart arrays
     if (isDoubleArrays) {
       if (/\b(?:const\s+)?float\s*\*\s*[A-Za-z_]\w*\s*=\s*&?sc\.(?:BaseData|Subgraph|Close|Open|High|Low)\b/.test(code)) {
         push({
@@ -294,7 +478,7 @@ export function lintStudySource(
       }
     }
 
-    // Rule 12: RTTI (dynamic_cast / typeid) fails under Sierra's /GR- compiler flag
+    // Rule 14: RTTI (dynamic_cast / typeid) fails under Sierra's /GR- compiler flag
     if (/\b(?:dynamic_cast\s*<|typeid\s*\()/.test(code)) {
       push({
         rule: 'rtti-banned-by-gr-minus',
@@ -305,7 +489,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 13: GetChartArray / GetChartBaseData called with literal 0 (Sierra chart numbers start at 1; negative numbers can be relative references)
+    // Rule 15: GetChartArray / GetChartBaseData called with literal 0
     if (/\bGetChart(?:BaseData|Array|DateTimeArray)\s*\(\s*0\s*,/.test(code)) {
       push({
         rule: 'invalid-chart-number-ref',
@@ -316,7 +500,7 @@ export function lintStudySource(
       })
     }
 
-    // Rule 14: WinHTTP / curl / blocking sleep inside study main function
+    // Rule 16: Blocking sleep or synchronous network call inside study
     if (/\b(?:Sleep\s*\(|std::this_thread::sleep_for|WinHttpSendRequest|URLDownloadToFile)\b/.test(code)) {
       push({
         rule: 'blocking-call-on-ui-thread',
@@ -325,6 +509,109 @@ export function lintStudySource(
         message: 'Blocking sleep or synchronous network call inside an ACSIL study freezes the Sierra Chart UI thread.',
         fix: 'Use Sierra async `sc.MakeHTTPRequest` + `sc.HTTPResponse` state machine instead of blocking calls.',
       })
+    }
+
+    // --- Runtime & Trading-Safety Linter v2 Rules (18-23): silent runtime bugs that compile with 0 MSVC errors ---
+
+    // Rule 18: Future-bar lookahead reads (`[sc.Index + N]`, including 2D `sc.BaseData[SC_LAST][sc.Index + N]`; ignores intentional LHS writes)
+    const lookaheadRe =
+      /\b(?:sc\.(?:Close|Open|High|Low|Volume|BaseDateTimeIn)|sc\.(?:BaseData|BaseDataIn|Subgraph)\[[^\]]+\]|Subgraph_[A-Za-z0-9_]+)\s*\[\s*sc\.Index\s*\+\s*(?:[1-9]\d*|[A-Za-z_]\w*)\s*\](?!\s*(?:=(?!=)|[+\-*/]=))/
+    if (lookaheadRe.test(code)) {
+      push({
+        rule: 'future-bar-lookahead',
+        severity: 'warning',
+        line: lineNo,
+        message: 'Reading `[sc.Index + k]` accesses future bars, causing backtest/Replay lookahead bias or silent clamped reads on the live bar.',
+        fix: 'Compute signals strictly from `sc.Index` and prior bars (`sc.Index - k`), never future bars.',
+      })
+    }
+
+    // Rule 19: Unguarded negative bar index (`[sc.Index - N]` with no warm-up guard)
+    if (
+      !hasIndexWarmupGuard &&
+      /\b(?:sc\.(?:Close|Open|High|Low|Volume|BaseDateTimeIn)|sc\.(?:BaseData|BaseDataIn|Subgraph)\[[^\]]+\]|Subgraph_[A-Za-z0-9_]+)\s*\[\s*sc\.Index\s*-\s*[1-9]\d*\s*\]/.test(
+        code
+      )
+    ) {
+      push({
+        rule: 'unguarded-negative-index',
+        severity: 'warning',
+        line: lineNo,
+        message: 'Indexing `[sc.Index - N]` without a warm-up guard (e.g. `if (sc.Index < N) return;`) reads clamped index-0 values silently on initial bars.',
+        fix: 'Add `if (sc.Index < N) return;` before accessing `[sc.Index - N]` (note: `sc.DataStartIndex` only affects drawing, not array reads).',
+      })
+    }
+
+    // Rule 20: Mutable `static` local inside SCSFExport function (corrupts state across charts sharing the DLL)
+    if (
+      inStudyFn &&
+      /^\s*static\s+(?!const\b|constexpr\b)(?:int|int32_t|int64_t|uint32_t|uint64_t|long|short|float|double|bool|char|SCString|SCDateTime|std::[A-Za-z_]\w*)\b/.test(
+        code
+      )
+    ) {
+      push({
+        rule: 'mutable-static-state',
+        severity: 'warning',
+        line: lineNo,
+        message: 'Mutable `static` variable inside an SCSFExport study is shared across EVERY chart instance using this DLL, silently corrupting multi-chart and Replay state.',
+        fix: 'Store per-instance state in `sc.GetPersistentInt/Double/Int64/SCDateTime/Pointer(...)` instead of `static` locals.',
+      })
+    }
+
+    // Rule 21: Passing SCString directly to variadic Format("%s", str) / snprintf without .GetChars() (per-function scoped)
+    if (fnScStringVars.size > 0 && /\b(?:Format|AppendFormat|snprintf|_snprintf|sprintf_s)\s*\(/.test(code)) {
+      const callM = /\b(?:Format|AppendFormat|snprintf|_snprintf|sprintf_s)\s*\(([^;]+)\)/.exec(code)
+      if (callM && callM[1] && callM[1].includes('%s')) {
+        const argsPart = callM[1].replace(/^[^,]+,/, '')
+        for (const varName of fnScStringVars) {
+          const bareVarRe = new RegExp(`(?:^|[,\\s(])${varName}(?=[,\\s)]|$)`)
+          const safeCallRe = new RegExp(`\\b${varName}\\.(?:GetChars|c_str)\\s*\\(`)
+          if (bareVarRe.test(argsPart) && !safeCallRe.test(argsPart)) {
+            push({
+              rule: 'scstring-variadic-format',
+              severity: 'error',
+              line: lineNo,
+              message: `SCString variable "${varName}" passed directly to variadic Format/snprintf "%s" without .GetChars() (compiles cleanly under MSVC but causes garbage text or crashes at runtime).`,
+              fix: `Pass \`${varName}.GetChars()\` instead of \`${varName}\`.`,
+            })
+            break
+          }
+        }
+      }
+    }
+
+    // Rule 22: SetAlert / AddMessageToLog without recalculation/live-bar guard (excluding one-shot SetDefaults/LastCallToFunction blocks)
+    if (!hasLiveBarGuard && !inOneShotBlock && !pendingOneShotBlock && /\bsc\.(?:SetAlert|AddMessageToLog)\s*\(/.test(code)) {
+      push({
+        rule: 'alert-or-log-without-recalc-guard',
+        severity: 'warning',
+        line: lineNo,
+        message: 'sc.SetAlert / sc.AddMessageToLog called without a recalculation or live-bar guard, flooding alerts/logs on every chart reload.',
+        fix: 'Guard with `if (!sc.IsFullRecalculation)` (or check live bar) before firing alerts or logging.',
+      })
+    }
+
+    // Rule 23: sc.UpdateAlways = 1 combined with unthrottled heavy external/cross-chart calls
+    if (
+      /\bsc\.UpdateAlways\s*=\s*(?:1|true)\b/.test(code) &&
+      !hasTimeThrottle &&
+      /\b(?:MakeHTTPRequest|GetStudyProfileInformation|GetChartBaseData)\s*\(/.test(strippedAll)
+    ) {
+      push({
+        rule: 'unthrottled-update-always',
+        severity: 'warning',
+        line: lineNo,
+        message: 'sc.UpdateAlways = 1 paired with unthrottled heavy API calls (MakeHTTPRequest / GetStudyProfileInformation / GetChartBaseData) can hammer the UI thread every ~100ms.',
+        fix: 'Throttle heavy calls using elapsed clock time (`sc.GetCurrentDateTime()` + `sc.GetPersistentInt/Double`).',
+      })
+    }
+
+    // Close single-line braceless one-shot if (sc.SetDefaults) / if (sc.LastCallToFunction)
+    if (pendingOneShotBlock && !sawOneShotOpenBrace && trimmed.endsWith(';')) {
+      pendingOneShotBlock = false
+    }
+    if (fileBraceDepth === 0) {
+      fnScStringVars.clear()
     }
   }
 

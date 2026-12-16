@@ -70,7 +70,7 @@ function renderLlmsTxt(): string {
 
   return `# sierrachart-mcp
 
-> Local, version-exact MCP server, CLI, 16-rule header-adaptive static linter, and 3-layer sandboxed MSVC compile checker for Sierra Chart ACSIL C++ development. Zero telemetry, MIT-licensed, works across all AI coding agents.
+> Local, version-exact MCP server, CLI, 23-rule header-adaptive & runtime-hazard static linter, 3-layer sandboxed MSVC compile checker, and Sierra binary log/SCID/chartbook inspector for Sierra Chart ACSIL C++ development. Zero telemetry, MIT-licensed, works across all AI coding agents.
 
 ## Quick Install & Setup
 
@@ -84,9 +84,9 @@ sierrachart-mcp export-rules .  # Non-destructively add agent rules to a study r
 ## Recommended Agent Workflow for Sierra Chart C++
 
 1. Call \`doctor\` (or read \`sierra://env\`) to confirm the user's exact local Sierra Chart App Version, \`SC_DLL_VERSION\`, and \`t_ChartArrayDataType\` (\`double\` on 2980+).
-2. Call \`lookup_acsil\` before writing any \`sc.*\` call, struct field, enum, or macro.
+2. Batch-verify ACSIL signatures and struct fields in one round-trip via \`lookup_acsil(queries: "SymA,SymB,...")\` before writing any \`sc.*\` call, struct field, enum, or macro.
 3. Call \`search_sierra_source\` / \`read_sierra_source\` to check official \`Studies*.cpp\` and example idioms for GDI, Market Profile/TPO, trade statistics, or order entry.
-4. After writing or editing a study, run \`lint_study\` and \`compile_check_study\` (\`mode: "syntax"\`) until both return 0 errors.
+4. After writing or editing a study, run \`compile_check_study\` (\`mode: "syntax"\` - runs 23-rule \`lint_study\` + local MSVC \`/Zs\` with header-backed fix hints in a single call on Windows; call \`lint_study\` directly on Linux/macOS) until it returns 0 errors.
 
 ## MCP Tools & CLI Commands
 
@@ -113,6 +113,7 @@ ${promptLines.join('\n')}
 - [templates/AGENTS.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/templates/AGENTS.md): Drop-in study repo instructions for Codex, Claude Code, and terminal agents
 - [templates/sierrachart.mdc](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/templates/sierrachart.mdc): Cursor rule file for \`.cpp\` / \`.h\` study repos
 - [benchmarks/results/2026-12-15-v2.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/benchmarks/results/2026-12-15-v2.md): 45-study (15 tasks x 3 arms) reproducible benchmark report with Fisher exact p-values and grader methodology
+- [benchmarks/results/2026-12-15-v02.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/benchmarks/results/2026-12-15-v02.md): v0.2.0 reproducible benchmark report (runtime-hazard recall/precision + live speed & binary tool timings)
 - [CONTRIBUTING.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/CONTRIBUTING.md): Local dev checks and strict legal hygiene rules
 - [CHANGELOG.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/CHANGELOG.md): Release history
 `

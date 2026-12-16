@@ -3,11 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  assembleSafeCompilerEnv,
   compileCheckStudy,
   discoverMsvcToolchain,
+  extractAllowlistedMsvcEnv,
   findDisallowedPathsInOutput,
   findDisallowedSourceDependencies,
   scanUnsafeDirectives,
+  tryLoadMsvcEnvDiskCache,
 } from '../src/core/compile.js'
 import { validateDocSlug } from '../src/core/docs.js'
 import { isUnsafeWindowsPath, readFileSafe, validateAndResolvePath } from '../src/core/paths.js'
@@ -171,5 +174,94 @@ describe('path & compiler security hardening', () => {
     expect(() => validateDocSlug('../etc/passwd')).toThrow(/Invalid/)
     expect(() => validateDocSlug('https://evil.com/x')).toThrow(/Invalid/)
     expect(() => validateDocSlug('foo?bar=1')).toThrow(/Invalid/)
+  })
+
+  it('MSVC env cache allowlists only toolchain vars (never secrets or CL/_CL_/LINK) and deletes legacy schema-1 files', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-mcp-envcache-'))
+    const installRoot = path.join(tmp, 'VS')
+    const binDir = path.join(installRoot, 'VC', 'bin')
+    const incDir = path.join(installRoot, 'VC', 'include')
+    const libDir = path.join(installRoot, 'VC', 'lib')
+    const cacheSub = path.join(tmp, 'cache')
+    fs.mkdirSync(binDir, { recursive: true })
+    fs.mkdirSync(incDir, { recursive: true })
+    fs.mkdirSync(libDir, { recursive: true })
+    fs.mkdirSync(cacheSub, { recursive: true })
+    const fakeCl = path.join(binDir, 'cl.exe')
+    fs.writeFileSync(fakeCl, 'mz', 'utf8')
+
+    try {
+      const raw = {
+        INCLUDE: `${incDir};${tmp}`,
+        LIB: libDir,
+        LIBPATH: `${libDir};C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319`,
+        PATH: `${binDir};${tmp}`,
+        ANTHROPIC_API_KEY: 'sk-ant-secret-do-not-cache',
+        GITHUB_TOKEN: 'ghp_secret_token',
+        CL: '/FI evil.h',
+        _CL_: '/D EVIL=1',
+        LINK: '/OUT:evil.dll',
+      }
+      const { toolchainEnv, pathEntries } = extractAllowlistedMsvcEnv(raw, installRoot)
+      expect(toolchainEnv['INCLUDE']).toBe(incDir)
+      expect(toolchainEnv['LIBPATH']).toBe(libDir)
+      expect(toolchainEnv['ANTHROPIC_API_KEY']).toBeUndefined()
+      expect(toolchainEnv['GITHUB_TOKEN']).toBeUndefined()
+      expect(toolchainEnv['CL']).toBeUndefined()
+      expect(toolchainEnv['_CL_']).toBeUndefined()
+      expect(toolchainEnv['LINK']).toBeUndefined()
+      expect(pathEntries).toEqual([binDir])
+
+      const assembled = assembleSafeCompilerEnv(toolchainEnv, pathEntries)
+      expect(assembled['ANTHROPIC_API_KEY']).toBeUndefined()
+      expect(assembled['CL']).toBeUndefined()
+
+      // Valid schema-2 cache built from filtered toolchainEnv (after stripping .NET LIBPATH) MUST HIT on reload
+      const sha = 'a'.repeat(64)
+      const cacheFile = path.join(cacheSub, `msvc-env-${sha.slice(0, 12)}.json`)
+      const clStat = fs.statSync(fakeCl)
+      fs.writeFileSync(
+        cacheFile,
+        JSON.stringify({
+          schemaVersion: 2,
+          vcvarsallPath: 'vcvarsall.bat',
+          vcvarsallSha256: sha,
+          installRoot,
+          clPath: fakeCl,
+          clMtimeMs: Math.floor(clStat.mtimeMs),
+          pathEntries,
+          toolchainEnv,
+        }),
+        'utf8'
+      )
+      const loaded = tryLoadMsvcEnvDiskCache(tmp, 'vcvarsall.bat', sha, installRoot)
+      expect(loaded).not.toBeNull()
+      expect(loaded?.fromDiskCache).toBe(true)
+      expect(loaded?.includeDirs).toEqual([incDir])
+
+      // Legacy schema-1 file must be rejected AND auto-deleted
+      fs.writeFileSync(cacheFile, JSON.stringify({ schemaVersion: 1, env: { ANTHROPIC_API_KEY: 'leak' } }), 'utf8')
+      expect(tryLoadMsvcEnvDiskCache(tmp, 'vcvarsall.bat', sha, installRoot)).toBeNull()
+      expect(fs.existsSync(cacheFile)).toBe(false)
+
+      // Tampered INCLUDE outside installRoot in schema-2 must be rejected
+      fs.writeFileSync(
+        cacheFile,
+        JSON.stringify({
+          schemaVersion: 2,
+          vcvarsallPath: 'vcvarsall.bat',
+          vcvarsallSha256: sha,
+          installRoot,
+          clPath: fakeCl,
+          clMtimeMs: Math.floor(clStat.mtimeMs),
+          pathEntries: [binDir],
+          toolchainEnv: { INCLUDE: tmp, LIB: libDir },
+        }),
+        'utf8'
+      )
+      expect(tryLoadMsvcEnvDiskCache(tmp, 'vcvarsall.bat', sha, installRoot)).toBeNull()
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

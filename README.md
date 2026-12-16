@@ -7,7 +7,7 @@
 
 Local, version-exact **MCP server, CLI, static linter, and MSVC compile checker** for **Sierra Chart ACSIL C++** development. Built to work across **every AI coding agent** (Claude Code, Claude Desktop, Cursor, Windsurf, VS Code Copilot, Codex CLI, Antigravity, and web chat LLMs) at **$0/month**.
 
-Instead of guessing from stale pre-2980 training data or grepping megabytes of raw C++ headers every session, `sierrachart-mcp` indexes **your exact local `ACS_Source` headers and 600+ official Sierra studies**, runs 16 header-adaptive pitfall checks, and verifies C++ syntax with your local MSVC compiler before you ever touch a Remote Build or reload a DLL.
+Instead of guessing from stale pre-2980 training data or grepping megabytes of raw C++ headers every session, `sierrachart-mcp` indexes **your exact local `ACS_Source` headers and 600+ official Sierra studies**, runs 23 header-adaptive & silent runtime-hazard checks, verifies C++ syntax with allowlisted disk-cached MSVC + header-backed fix hints, and decodes Sierra's binary `.scid`, `.Cht`, `TradeActivityLogs`, and `CrashReports` files locally.
 
 > **For AI Agents & Crawlers:** See [`llms.txt`](llms.txt) for a concise machine-readable overview, or [`skills/acsil-dev/SKILL.md`](skills/acsil-dev/SKILL.md) for the portable Agent Skill.
 
@@ -17,9 +17,10 @@ Instead of guessing from stale pre-2980 training data or grepping megabytes of r
 
 | Dimension | Pointing an Agent at `ACS_Source` | With `sierrachart-mcp` |
 |---|---|---|
-| **Lookup speed & token cost** | Agent greps/reads multi-MB headers (`sierrachart.h` 4.5k lines, `scstructures.h` 4.1k lines, `Studies*.cpp` 2.1 MB), burning context & turns | **Cached exact lookup** (`lookup_acsil`) returning only the matching struct/method signature instead of whole header files |
-| **Compile checking** | Agent has to locate `vswhere`/`vcvarsall.bat`, get Windows quoting right, and match Sierra's `/GR- /EHa /D _WINDLL` flags every new thread | **One-call `/Zs` syntax check** (`compile_check_study`) matching Sierra's flags without touching locked `Data\*_64.dll` |
-| **Silent runtime bugs (that still compile)** | Easy to miss unless you remember to prompt every quirk | **16 automatic header-adaptive lint rules** catch missing `MaintainTradeStatisticsAndTradesData = 1`, `GetBarHasClosedStatus(ArraySize - 1)`, removed `FreeDLL`/`HMS_TIME`, unqualified `HMSToTime`, missing GDI/pointer teardown, non-ASCII GDI text, and VAP-vs-TPO mistakes |
+| **Lookup speed & token cost** | Agent greps/reads multi-MB headers (`sierrachart.h` 4.5k lines, `scstructures.h` 4.1k lines, `Studies*.cpp` 2.1 MB), burning context & turns | **Batched cached lookup** (`lookup_acsil --queries "A,B,C"`) resolves up to 12 exact signatures in 1 call (~536 ms for 8 symbols via CLI; -87% calls & -37% payload in MCP) |
+| **Compile checking** | Agent has to locate `vswhere`/`vcvarsall.bat`, get Windows quoting right, and match Sierra's `/GR- /EHa /D _WINDLL` flags every new thread | **One-call `/Zs` syntax check + 23-rule lint** (`compile_check_study`, ~1.48s warm with allowlisted disk-cached MSVC env) + exact header-backed error suggestions |
+| **Silent runtime bugs (that still compile)** | `cl.exe /W3` catches **0 / 18 (0% errors, 0% warnings)** on 18 synthetic runtime-bug studies | **23 automatic rules** catch lookahead `[sc.Index + k]`, unguarded `sc.Index - N`, mutable `static` multi-chart state, per-function `SCString` variadic `Format` crashes, unguarded alerts/logs, unthrottled `UpdateAlways` heavy calls, `MaintainTradeStatisticsAndTradesData`, and GDI teardown (**18/18 recall on synthetic seeds, 0 new-rule errors / 7 warnings across 69k lines of official Sierra `ACS_Source`**) |
+| **Sierra binary files & logs** | Raw grep cannot read binary `.scid`, `.Cht`, `TradeActivityLogs/*.data`, or `.dmp` crash dumps | **O(log N) `.scid` binary-search slicing** (493 ms on a 4.36 GB file, auto `SymbolSettings` price scaling), **stale/missing DLL `.Cht` audit**, **redacted `TradeActivityLogs` TLV decoding**, and **zero-memory-read `.dmp` crash triage** |
 | **Sierra Chart updates** | Agent has no idea what changed between builds | Auto-reindexes by header SHA-256 + **`diff_acsil_version`** shows every added, removed, or changed API |
 | **Works across all tools** | Full-shell IDE agents only | Works in **Claude Desktop, Claude Code, Cursor, Windsurf, VS Code Copilot, Codex CLI, Antigravity**, plus **`bundle`** for web chats |
 
@@ -31,6 +32,14 @@ Instead of guessing from stale pre-2980 training data or grepping megabytes of r
 2. **Instant breaking-change diff (`diff_acsil_version`):** One command lists every Sierra method, struct field, typedef (such as `t_ChartArrayDataType`), or macro added, removed, or changed since your prior version.
 3. **Catch broken studies in ~1 second:** Run `sierrachart-mcp lint <study.cpp>` and `sierrachart-mcp check <study.cpp>` right after updating Sierra Chart to find broken calls or new narrowing warnings before restarting Sierra or hitting Remote Build failures.
 4. **Weekly upstream release alerts:** A free GitHub Actions workflow checks Sierra Chart's `Whats_New.php` every Monday and opens a triage issue whenever a new build ships.
+
+**Recommended 3-command check right after updating Sierra Chart:**
+
+```bash
+sierrachart-mcp doctor            # Re-indexes new headers & confirms parser health
+sierrachart-mcp diff              # Lists added, removed, or changed ACSIL APIs
+sierrachart-mcp check MyStudy.cpp # Runs MSVC + 23-rule runtime lint in one call
+```
 
 ---
 
@@ -50,12 +59,25 @@ Tested on **Sierra Chart 2985** (`SC_DLL_VERSION 2969`, `t_ChartArrayDataType = 
 
 **Key honest takeaways from all 45 studies:**
 - **Vs. Baseline (web chats & unconfigured agents):** 6 of 15 baseline studies failed to compile (`s_ACSTradeStatistics` vs `n_ACSIL::s_TradeStatistics`, unqualified `HMSToTime`, removed `sc.FreeDLL`, hallucinated `DRAWSTYLE_HORIZONTAL_LINE`) and 4 more emitted `C4244` double-to-float truncation warnings. Both local-header arms hit **15/15 (100%)** with zero errors and zero warnings.
-- **Vs. Raw `ACS_Source` + `cl.exe` (full-shell power-user agent):** A strong full-shell coding agent manually grepping `ACS_Source` and calling `vcvarsall.bat` + `cl.exe` achieved the same 100% compile quality (and ran slightly faster per study than invoking the CLI as fresh subprocesses). `sierrachart-mcp`'s advantage is bringing that 100% compile/lint workflow with **zero setup** to **every client** (including non-shell hosts like Claude Desktop and web chats via `bundle`), wrapped in a **3-layer compiler sandbox**, plus Sierra version diffs (`diff_acsil_version`), 16-rule header-adaptive linting, and `.scid`/`.Cht` binary inspection.
+- **Vs. Raw `ACS_Source` + `cl.exe` (full-shell power-user agent):** A strong full-shell coding agent manually grepping `ACS_Source` and calling `vcvarsall.bat` + `cl.exe` achieved the same 100% compile quality (and ran slightly faster per study than invoking v0.1.0 CLI as fresh subprocesses). `sierrachart-mcp`'s advantage is bringing that 100% compile/lint workflow with **zero setup** to **every client** (including non-shell hosts like Claude Desktop and web chats via `bundle`), wrapped in a **3-layer compiler sandbox**, plus Sierra version diffs (`diff_acsil_version`), 23-rule header-adaptive & silent runtime-hazard linting, and binary `.scid`/`.Cht`/log/crash inspection.
 - All 45 generated `.cpp` files are committed under [`benchmarks/runs/2026-12-15-v2/`](benchmarks/runs/2026-12-15-v2/) so anyone with Sierra Chart + MSVC can reproduce grading locally:
 
 ```bash
 npx tsx benchmarks/grade.ts benchmarks/runs/2026-12-15-v2 benchmarks/tasks-v2.json
 ```
+
+### v0.2.0 Runtime-Hazard & Speed Benchmarks
+
+See full methodology and CLI-vs-MCP notes in [`benchmarks/results/2026-12-15-v02.md`](benchmarks/results/2026-12-15-v02.md):
+
+| Benchmark | Before (v0.1.0 / `cl.exe`) | After (v0.2.0) | Result |
+|---|---:|---:|---|
+| **Silent Runtime-Hazard Recall** (18 synthetic seeded studies, 0 MSVC errors & 0 warnings) | 0 / 18 (`cl.exe /W3`: 0% err, 0% warn) | **18 / 18 (100%)** | Catches silent bugs `cl.exe` never flags |
+| **Real-Code Precision Check** (15 clean benchmark studies + 17 official `ACS_Source` files / 69k lines, 6 new rules) | n/a | **0 / 15** clean hits; **0 err / 7 warn** on 69k official lines | Low-noise on real Sierra C++ |
+| **8-Symbol ACSIL Lookup (CLI)** | 3,258 ms (8 CLI calls, 23.4 KB) | **536 ms (1 batch CLI call, 14.8 KB)** | **6.08x faster in CLI**, -87% calls, -37% bytes |
+| **Compile Check + Lint (1 study, CLI cold -> warm)** | 6,771 ms (2 CLI calls, cold env) | **1,479 ms (1 warm combined call)** | **4.58x faster** (saves 5.29s on cold start) |
+| **4.36 GB `.scid` Binary-Search (`--start`) 5m Slice + VWAP** | Not supported | **493 ms** (236k recs -> 25 bars) | O(log N) binary search |
+| **Binary `TradeActivityLogs` / `CrashReports` Triage** | Not supported | **502 ms / 440 ms** | Redacted + scaled TLV & header-only MDMP |
 <!-- BENCHMARK:RESULTS:END -->
 
 ---
@@ -106,13 +128,14 @@ Non-destructively inserts marked sections into `AGENTS.md` / `CLAUDE.md` (never 
 | MCP Tool | CLI Equivalent | Mode | What It Does |
 |---|---|---|---|
 | `doctor` | `sierrachart-mcp doctor` | Core (always on) | Inspect the local Sierra Chart installation(s), App vs SC_DLL_VERSION, t_ChartArrayDataType, header index health, MSVC Build Tools availability, and enabled capabilities. |
-| `lookup_acsil` | `sierrachart-mcp lookup <query>` | Core (always on) | Look up exact declarations, overloads, struct members, enums, typedefs, and macros from the user's local Sierra Chart ACS_Source headers. |
+| `lookup_acsil` | `sierrachart-mcp lookup <query>` | Core (always on) | Look up exact declarations, overloads, struct members, enums, typedefs, and macros from the user's local Sierra Chart ACS_Source headers. Supports single query or comma-separated batch queries (up to 12 symbols in one call). |
 | `search_sierra_source` | `sierrachart-mcp search <query>` | Core (always on) | Search across the user's local Sierra Chart headers, 600+ official built-in Studies*.cpp, and example C++ files for real ACSIL idioms and API usage. |
 | `read_sierra_source` | `sierrachart-mcp read` | Core (always on) | Read a bounded slice (<= 200 lines / ~5.6 KB) of a local Sierra Chart header, official study by scsf_ name, or user study file inside allowed roots. |
-| `lint_study` | `sierrachart-mcp lint <file>` | Core (always on) | Run 16 header-adaptive static checks against a Sierra Chart ACSIL C++ study file (bare std::max, removed HMS_TIME/FreeDLL, unqualified HMSToTime, legacy V2 trade stats, GDI teardown/DPI/ASCII, double array narrowing, /GR- RTTI, BHCS bug, persistent pointer leaks). |
-| `compile_check_study` | `sierrachart-mcp check <file>` | Core (always on) | Compile-check a Sierra Chart ACSIL C++ study using local MSVC cl.exe (/std:c++17 /EHa /GR- /I ACS_Source) in safe syntax-only (/Zs, default) or temp object (/c) mode without touching locked Data\*_64.dll files. |
-| `inspect_scid` | `sierrachart-mcp scid [path]` | Core (always on) | Inspect a Sierra Chart .scid intraday data file in O(1) time (record count, first/last timestamp, OHLCV, bloat/staleness warnings) or scan the Sierra Data directory for large/stale .scid files. |
-| `inspect_chartbook` | `sierrachart-mcp chartbook <file>` | Core (always on) | Read-only heuristic inspection of a Sierra Chart .Cht chartbook (decompressed with 32 MB zip-bomb cap) listing detected custom DLLs, scsf_ functions, and symbol strings. Never modifies chartbooks. |
+| `lint_study` | `sierrachart-mcp lint <file>` | Core (always on) | Run 23 header-adaptive & silent runtime-hazard checks against a Sierra Chart ACSIL C++ study file (bare std::max, removed HMS_TIME/FreeDLL, unqualified HMSToTime, legacy V2 trade stats, future-bar lookahead, unguarded negative index, mutable static state, SCString variadic Format, unguarded alerts/logs, unthrottled UpdateAlways heavy calls, GDI teardown/DPI/ASCII, double narrowing, /GR- RTTI). Supports // sclint-disable and // sclint-disable-next-line. |
+| `compile_check_study` | `sierrachart-mcp check [file]` | Core (always on) | Compile-check a Sierra Chart ACSIL C++ study (or batch via filePaths) using local MSVC cl.exe (/std:c++17 /EHa /GR- /Zs) with allowlisted disk-cached MSVC env, header-backed error suggestions, and combined 23-rule lint by default without touching locked Data\*_64.dll files. |
+| `inspect_scid` | `sierrachart-mcp scid [path]` | Core (always on) | Inspect a Sierra Chart .scid intraday data file in O(1) time (record count, OHLCV, bloat/staleness) or O(log N) binary-search any UTC timestamp window returning aggregated OHLCV/Delta/VWAP bars, or omit filePath to scan Data\ for large/stale .scid files. |
+| `inspect_chartbook` | `sierrachart-mcp chartbook <file>` | Core (always on) | Read-only heuristic inspection of a Sierra Chart .Cht chartbook (32 MB zip-bomb cap) listing detected custom DLLs, scsf_ functions, symbols, and dependency health (missing/stale DLLs where .cpp is newer than _64.dll, plus large/stale .scid files). Never modifies chartbooks. |
+| `inspect_logs` | `sierrachart-mcp logs --source <src>` | Core (always on) | Read-only binary decoder for Sierra Chart TradeActivityLogs\*.data (order submits, fills, rejects, OCO parent links with account IDs redacted by default and SymbolSettings price scaling) and CrashReports\*.dmp minidumps (exception + faulting module/offset + timestamp-verified .map lookup, never reading process memory). |
 | `diff_acsil_version` | `sierrachart-mcp diff [snapshot]` | Core (always on) | Compare the current local Sierra Chart header snapshot against a prior local snapshot captured before a Sierra update, showing added, removed, and changed ACSIL declarations. |
 | `fetch_sierra_doc` | `sierrachart-mcp doc <slug>` | Opt-in (`allowWebDocs`) | Opt-in: Fetch a specific documentation page from sierrachart.com/index.php?page=doc/<slug> (24h cached, 1 MB cap, no redirects). Enabled only via local config/env. |
 | `build_dll` | `sierrachart-mcp build-dll <file>` | Opt-in (`allowBuildDll`) | Opt-in: Compile a study into a 64-bit DLL using local MSVC. Writes to a staging folder by default; writes to Sierra Data\ only when allowDllWrite is also enabled. |

@@ -11,6 +11,8 @@ const BOOLEAN_FLAGS = new Set([
   'regex',
   'w4',
   'build-log',
+  'no-lint',
+  'only-orders',
   'help',
   'version',
   'force',
@@ -25,13 +27,14 @@ function printHelp(): void {
     '  sierrachart-mcp serve [--sierra-dir <path>]           Start MCP stdio server (also default when stdin is piped)',
     '  sierrachart-mcp init [--sierra-dir <path>] [--client <id|all>] [--yes] [--dry-run] [--json]',
     '  sierrachart-mcp doctor [--sierra-dir <path>] [--json]',
-    '  sierrachart-mcp lookup <query> [--kind <k>] [--header <h>] [--detail summary|full] [--limit N] [--json]',
+    '  sierrachart-mcp lookup [query] [--queries "A,B,C"] [--kind <k>] [--header <h>] [--detail summary|full] [--limit N] [--json]',
     '  sierrachart-mcp search <query> [--scope all|headers|studies|examples] [--regex] [--limit N] [--json]',
     '  sierrachart-mcp read [--file <f>] [--study <name>] [--start N] [--end N] [--json]',
     '  sierrachart-mcp lint <file> [--start N] [--end N] [--json]',
-    '  sierrachart-mcp check <file> [--mode syntax|object] [--w4] [--build-log] [--json]',
-    '  sierrachart-mcp scid [file] [--limit N] [--json]',
+    '  sierrachart-mcp check [file] [--files "a.cpp,b.cpp"] [--mode syntax|object] [--w4] [--no-lint] [--build-log] [--json]',
+    '  sierrachart-mcp scid [file] [--start <iso>] [--end <iso>] [--tail N] [--agg N] [--limit N] [--json]',
     '  sierrachart-mcp chartbook <file> [--json]',
+    '  sierrachart-mcp logs --source trade-activity|crash [--file <f>] [--date YYYY-MM-DD] [--account <alias>] [--symbol <sym>] [--order-id <id>] [--only-orders] [--limit N] [--json]',
     '  sierrachart-mcp diff [snapshot] [--limit N] [--json]',
     '  sierrachart-mcp doc <slug> [--json]                   (requires allowWebDocs capability)',
     '  sierrachart-mcp build-dll <file> [--w4] [--json]      (requires allowBuildDll capability)',
@@ -169,7 +172,8 @@ async function main(): Promise<void> {
         const query = positional.slice(1).join(' ').trim()
         emit(
           await ws.executeTool('lookup_acsil', {
-            query,
+            query: query || undefined,
+            queries: flagStr(flags, 'queries'),
             kind: flagStr(flags, 'kind'),
             header: flagStr(flags, 'header'),
             detail: flagStr(flags, 'detail'),
@@ -217,10 +221,13 @@ async function main(): Promise<void> {
 
       case 'check': {
         const filePath = positional[1] ?? flagStr(flags, 'file') ?? ''
+        const filePaths = flagStr(flags, 'files')
         const res = (await ws.executeTool('compile_check_study', {
-          filePath,
+          filePath: filePath || undefined,
+          filePaths,
           mode: flagStr(flags, 'mode') === 'object' ? 'object' : 'syntax',
           warningLevel: flags['w4'] ? 4 : 3,
+          includeLint: !flags['no-lint'],
           includeBuildLog: Boolean(flags['build-log']),
         })) as { ok: boolean }
         emit(res)
@@ -233,6 +240,10 @@ async function main(): Promise<void> {
         emit(
           await ws.executeTool('inspect_scid', {
             filePath,
+            startTime: flagStr(flags, 'start'),
+            endTime: flagStr(flags, 'end'),
+            tailBars: flagNum(flags, 'tail'),
+            aggregateMinutes: flagNum(flags, 'agg'),
             limit: flagNum(flags, 'limit'),
           })
         )
@@ -242,6 +253,22 @@ async function main(): Promise<void> {
       case 'chartbook': {
         const filePath = positional[1] ?? flagStr(flags, 'file') ?? ''
         emit(await ws.executeTool('inspect_chartbook', { filePath }))
+        return
+      }
+
+      case 'logs': {
+        emit(
+          await ws.executeTool('inspect_logs', {
+            source: flagStr(flags, 'source') ?? positional[1] ?? 'trade-activity',
+            filePath: flagStr(flags, 'file'),
+            date: flagStr(flags, 'date'),
+            accountAlias: flagStr(flags, 'account'),
+            symbol: flagStr(flags, 'symbol'),
+            orderId: flagStr(flags, 'order-id'),
+            onlyOrders: Boolean(flags['only-orders']),
+            limit: flagNum(flags, 'limit'),
+          })
+        )
         return
       }
 

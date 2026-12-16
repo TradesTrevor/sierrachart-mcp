@@ -775,3 +775,44 @@ export function lookupAcsil(
     degraded: index.selfCheck.degraded,
   }
 }
+
+export interface BatchLookupResult {
+  appVersion: string | null
+  scDllVersion: string | null
+  chartArrayDataType: string | null
+  degraded: boolean
+  results: Record<string, { matches: Array<SymbolEntry & { members?: SymbolEntry[] }>; totalMatches: number }>
+}
+
+/**
+ * Batch lookup up to 12 ACSIL symbols in one call with a single shared header metadata envelope.
+ */
+export function lookupAcsilBatch(
+  index: HeaderIndex,
+  rawQueries: string[],
+  options?: { kind?: string; header?: string; detail?: 'summary' | 'full'; limitPerQuery?: number }
+): BatchLookupResult {
+  const unique = Array.from(new Set(rawQueries.map((q) => q.trim()).filter(Boolean))).slice(0, 12)
+  const perLimit = Math.min(Math.max(options?.limitPerQuery ?? 3, 1), 10)
+  const results: Record<string, { matches: Array<SymbolEntry & { members?: SymbolEntry[] }>; totalMatches: number }> = {}
+  for (const q of unique) {
+    const r = lookupAcsil(index, q, {
+      kind: options?.kind,
+      header: options?.header,
+      detail: options?.detail ?? 'summary',
+      limit: perLimit,
+    })
+    const compactMatches =
+      (options?.detail ?? 'summary') === 'summary'
+        ? r.matches.map((m) => (m.members && m.members.length > 12 ? { ...m, members: m.members.slice(0, 12) } : m))
+        : r.matches
+    results[q] = { matches: compactMatches, totalMatches: r.totalMatches }
+  }
+  return {
+    appVersion: index.appVersion,
+    scDllVersion: index.scDllVersion,
+    chartArrayDataType: index.chartArrayDataType,
+    degraded: index.selfCheck.degraded,
+    results,
+  }
+}

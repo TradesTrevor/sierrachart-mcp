@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildHeaderIndex, lookupAcsil } from '../src/core/headers.js'
+import { enrichMsvcDiagnostics } from '../src/core/compile.js'
+import { buildHeaderIndex, lookupAcsil, lookupAcsilBatch } from '../src/core/headers.js'
 import { diffAcsilVersion, saveSnapshotIfNew } from '../src/core/snapshots.js'
 import { createMockSierraInstall } from './helpers/mock-sierra.js'
 
@@ -33,6 +34,28 @@ describe('header indexing, lookup, and version diffing', () => {
       // Normalizes `sc.` prefix automatically
       const prefixed = lookupAcsil(idx, 'sc.GetStudyProfileInformation')
       expect(prefixed.matches[0]?.name).toBe('GetStudyProfileInformation')
+
+      // Batch lookup resolves multiple symbols in one call
+      const batch = lookupAcsilBatch(idx, ['GetStudyProfileInformation', 's_TradeStatistics', 'HMSToTime'])
+      expect(Object.keys(batch.results)).toEqual(['GetStudyProfileInformation', 's_TradeStatistics', 'HMSToTime'])
+      expect(batch.results['s_TradeStatistics']?.matches[0]?.kind).toBe('struct')
+
+      // Diagnostic enrichment attaches instant local header suggestions
+      const enriched = enrichMsvcDiagnostics(
+        [
+          { file: 's.cpp', line: 10, severity: 'error', code: 'C3861', message: "'HMSToTime': identifier not found" },
+          {
+            file: 's.cpp',
+            line: 12,
+            severity: 'error',
+            code: 'C2039',
+            message: "'TotalFlatToFlat': is not a member of 'n_ACSIL::s_TradeStatistics'",
+          },
+        ],
+        idx
+      )
+      expect(enriched[0]?.suggestion).toContain('SCDateTime::HMSToTime')
+      expect(enriched[1]?.suggestion).toContain('TotalFlatToFlatTrades')
     } finally {
       mock.cleanup()
       fs.rmSync(cacheDir, { recursive: true, force: true })

@@ -97,4 +97,58 @@ describe('header-adaptive ACSIL linter', () => {
       mock.cleanup()
     }
   })
+
+  it('catches v0.2.0 silent runtime hazards, scopes SCString per function, and respects // sclint-disable', () => {
+    const mock = createMockSierraInstall({ chartArrayType: 'double', includeHmsTime: false })
+    try {
+      const idx = buildHeaderIndex(mock.acsSourceDir, '2985')
+      const hazardous = [
+        '#include "sierrachart.h"',
+        'void HelperWithScString() {',
+        '  SCString Etf = "QQQ";',
+        '}',
+        'void HelperWithConstChar(const char* Etf) {',
+        '  SCString out;',
+        '  out.Format("ETF=%s", Etf);',
+        '}',
+        'SCSFExport scsf_Hazards(SCStudyInterfaceRef sc) {',
+        '  if (sc.SetDefaults) {',
+        '    sc.AutoLoop = 1;',
+        '    sc.UpdateAlways = 1;',
+        '    sc.AddMessageToLog("Defaults initialized", 0);',
+        '    return;',
+        '  }',
+        '  static int sharedCounter = 0;',
+        '  double nextClose = sc.BaseData[SC_LAST][sc.Index + 1];',
+        '  double prevClose = sc.Close[sc.Index - 3];',
+        '  SCString sym = sc.Symbol;',
+        '  SCString msg;',
+        '  msg.Format("SYM=%s", sym);',
+        '  SCGraphData gd;',
+        '  sc.GetChartBaseData(1, gd);',
+        '  sc.SetAlert(1, "boom");',
+        '  // sclint-disable-next-line future-bar-lookahead -- intentional peak check',
+        '  double suppressed = sc.Open[sc.Index + 2];',
+        '  double suppressed2 = sc.High[sc.Index + 3]; // sclint-disable -- reason',
+        '}',
+      ].join('\n')
+
+      const res = lintStudySource('Hazards.cpp', hazardous, idx)
+      const rules = new Set(res.findings.map((f) => f.rule))
+      expect(rules.has('unthrottled-update-always')).toBe(true)
+      expect(rules.has('mutable-static-state')).toBe(true)
+      expect(rules.has('future-bar-lookahead')).toBe(true)
+      expect(rules.has('unguarded-negative-index')).toBe(true)
+      expect(rules.has('scstring-variadic-format')).toBe(true)
+      expect(rules.has('alert-or-log-without-recalc-guard')).toBe(true)
+      // Cross-function SCString Etf must NOT falsely flag const char* Etf on line 7
+      expect(res.findings.filter((f) => f.rule === 'scstring-variadic-format').map((f) => f.line)).toEqual([21])
+      // SetDefaults AddMessageToLog on line 13 must NOT trigger alert-or-log-without-recalc-guard
+      expect(res.findings.filter((f) => f.rule === 'alert-or-log-without-recalc-guard').map((f) => f.line)).toEqual([24])
+      // Verify lines 26 and 27 were suppressed by sclint-disable-next-line and sclint-disable -- reason
+      expect(res.findings.filter((f) => f.rule === 'future-bar-lookahead').map((f) => f.line)).toEqual([17])
+    } finally {
+      mock.cleanup()
+    }
+  })
 })

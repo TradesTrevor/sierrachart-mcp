@@ -2,6 +2,16 @@
 
 All notable changes to `sierrachart-mcp` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-15
+
+### Added
+- **Speed & Batching Upgrades:** Allowlisted per-user disk caching (schema v2) of captured MSVC toolchain vars only (zero shell secrets persisted, `CL`/`_CL_`/`LINK`/`_LINK_` stripped, `realpathSync` validated, auto-retries on SDK `C1083`), batch `lookup_acsil` via `queries` (`6.08x` faster across 8 CLI calls, -87% calls & -37% payload in MCP), combined 23-rule lint-by-default in `compile_check_study` (`4.58x` faster CLI cold->warm, optional `filePaths` array batching), and exact local `HeaderIndex` fix suggestions on MSVC `C2039`/`C2065`/`C3861`/`C2664` errors.
+- **Silent Runtime-Hazard Linter v2 (23 rules total + `// sclint-disable`):** Added 6 high-precision runtime-hazard rules targeting silent bugs that compile with 0 MSVC `/W3` errors and 0 warnings (`future-bar-lookahead`, `unguarded-negative-index`, `mutable-static-state`, per-function scoped `scstring-variadic-format`, `alert-or-log-without-recalc-guard`, `unthrottled-update-always`), verified at 18/18 recall on synthetic seeded studies, 0/15 false positives on clean benchmark studies, and 0 new-rule errors / 7 warnings across 69,087 lines of official Sierra Chart `ACS_Source/*.cpp`.
+- **Binary Log & Crash Triage (`inspect_logs`):** Pure-TS decoder for binary `TradeActivityLogs/*.data` (v2 TLV with automatic account-ID redaction across fields, cross-record notes, and real `_UTC.<account>.data` filenames, strict `YYYY-MM-DD` date validation, redacted `acct#1..N` aliases, exact `activityType === 2` fill counts, and automatic `SymbolSettings/*.xml` price multipliers) plus header-only Windows Minidump (`CrashReports/*.dmp`) triage resolving faulting module, relative offset, and PE `TimeDateStamp`-verified `/MAP` C++ function names without ever reading process memory streams (`memoryStreamsRead: false`).
+- **O(log N) `.scid` Time-Slice & Stale-DLL Chartbook Audit:** Added binary-searched UTC `startTime`/`endTime`/`tailBars`/`aggregateMinutes` OHLCV/Delta/VWAP slicing to `inspect_scid` (493 ms on a 4.36 GB tick file with explicit `--start`, applying automatic `SymbolSettings/*.xml` price scaling and reporting `priceMultiplier`) and TLV-aware `dependencyHealth` cross-checking to `inspect_chartbook` (accurately parses `<DllStem>.scsf_<FuncName>` and dotted `.scid` filenames to flag missing/stale DLLs and `.scid` files).
+- **MCP Payload & Prompt Discipline:** Raised `serializeBoundedResult` cap to 16 KB, tuned default slice/log limits so default MCP calls never truncate mid-JSON, and updated server instructions, prompts, skills, and rule templates to guide agents to batch lookups and run combined check+lint in one pass.
+- **Reproducible v0.2.0 Benchmarks:** Added `benchmarks/bench-v02-hazards.ts`, `benchmarks/bench-v02-speed.ts`, and `benchmarks/results/2026-12-15-v02.md`.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

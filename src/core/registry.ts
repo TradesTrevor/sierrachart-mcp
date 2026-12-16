@@ -4,19 +4,23 @@ import { compileCheckStudy, discoverMsvcToolchain, readBuildProgramOutput } from
 import { loadRuntimeConfig, type RuntimeConfig } from './config.js'
 import { fetchSierraDoc } from './docs.js'
 import { PITFALLS_GUIDE, TEMPLATES_GUIDE } from './guides.js'
-import { buildHeaderIndex, computeHeaderSetHash, lookupAcsil, type HeaderIndex } from './headers.js'
+import { buildHeaderIndex, computeHeaderSetHash, lookupAcsil, lookupAcsilBatch, type HeaderIndex } from './headers.js'
 import { lintStudySource } from './lint.js'
+import { inspectCrashDumps, inspectTradeActivityLogs } from './logs.js'
 import { readFileSafe } from './paths.js'
 import { inspectChartbook, inspectScidFile, scanScidDirectory } from './scid.js'
 import { diffAcsilVersion, listSnapshots, saveSnapshotIfNew } from './snapshots.js'
 import { buildStudyIndex, readSierraSource, searchSierraSource, type StudyIndex } from './studies.js'
 
 export const PACKAGE_NAME = 'sierrachart-mcp'
-export const PACKAGE_VERSION = '0.1.0'
+export const PACKAGE_VERSION = '0.2.0'
 
 export interface ToolJsonSchema {
   type: 'object'
-  properties: Record<string, { type: 'string' | 'number' | 'boolean'; description: string; enum?: string[] }>
+  properties: Record<
+    string,
+    { type: 'string' | 'number' | 'boolean' | 'array'; items?: { type: 'string' }; description: string; enum?: string[] }
+  >
   required?: string[]
   additionalProperties: false
 }
@@ -49,9 +53,9 @@ export interface PromptDefinition {
 export const SERVER_INSTRUCTIONS = [
   'You are connected to sierrachart-mcp, which reads the user\'s exact local Sierra Chart ACS_Source headers, official studies, and local MSVC compiler.',
   'Always follow this workflow when writing or debugging Sierra Chart ACSIL C++ studies:',
-  '1. Call lookup_acsil before guessing any sc.* method, struct field, enum, or macro (Sierra 2980+ uses double chart arrays, removed HMS_TIME, and changed s_TradeStatistics fields).',
+  '1. Batch symbol checks with lookup_acsil(queries: "SymA,SymB,...") before guessing any sc.* method, struct field, enum, or macro (Sierra 2980+ uses double chart arrays, removed HMS_TIME, and changed s_TradeStatistics fields).',
   '2. Call search_sierra_source / read_sierra_source to check official Sierra Chart study idioms when using GDI, Market Profile/TPO, order entry, or cross-chart APIs.',
-  '3. After writing or editing a study, call lint_study and compile_check_study (syntax mode) to verify zero MSVC errors and zero ACSIL pitfalls before finishing.',
+  '3. After writing or editing a study, call compile_check_study (syntax mode - runs 23-rule lint_study + local MSVC /Zs with header fix hints in one call on Windows; call lint_study directly on Linux/macOS or for lint-only passes) and fix all errors before finishing.',
 ].join('\n')
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
@@ -71,7 +75,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: 'lookup_acsil',
     cliCommand: 'lookup <query>',
     description:
-      'Look up exact declarations, overloads, struct members, enums, typedefs, and macros from the user\'s local Sierra Chart ACS_Source headers.',
+      'Look up exact declarations, overloads, struct members, enums, typedefs, and macros from the user\'s local Sierra Chart ACS_Source headers. Supports single query or comma-separated batch queries (up to 12 symbols in one call).',
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -79,6 +83,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         query: {
           type: 'string',
           description: 'Exact or partial symbol name (e.g. GetStudyProfileInformation, s_TradeStatistics, HMSToTime, s_UseTool).',
+        },
+        queries: {
+          type: 'string',
+          description: 'Optional comma-separated batch of up to 12 symbol names to resolve in one round-trip (e.g. "GetTradeAccountData,s_TradeStatistics,HMSToTime").',
         },
         kind: {
           type: 'string',
@@ -96,10 +104,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
         limit: {
           type: 'number',
-          description: 'Maximum number of matching symbols to return (1-50, default 12).',
+          description: 'Maximum number of matching symbols to return (1-50, default 12; for batch queries, default 3 per symbol).',
         },
       },
-      required: ['query'],
       additionalProperties: false,
     },
   },
@@ -167,7 +174,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: 'lint_study',
     cliCommand: 'lint <file>',
     description:
-      'Run 16 header-adaptive static checks against a Sierra Chart ACSIL C++ study file (bare std::max, removed HMS_TIME/FreeDLL, unqualified HMSToTime, legacy V2 trade stats, GDI teardown/DPI/ASCII, double array narrowing, /GR- RTTI, BHCS bug, persistent pointer leaks).',
+      'Run 23 header-adaptive & silent runtime-hazard checks against a Sierra Chart ACSIL C++ study file (bare std::max, removed HMS_TIME/FreeDLL, unqualified HMSToTime, legacy V2 trade stats, future-bar lookahead, unguarded negative index, mutable static state, SCString variadic Format, unguarded alerts/logs, unthrottled UpdateAlways heavy calls, GDI teardown/DPI/ASCII, double narrowing, /GR- RTTI). Supports // sclint-disable and // sclint-disable-next-line.',
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -191,9 +198,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: 'compile_check_study',
-    cliCommand: 'check <file>',
+    cliCommand: 'check [file]',
     description:
-      'Compile-check a Sierra Chart ACSIL C++ study using local MSVC cl.exe (/std:c++17 /EHa /GR- /I ACS_Source) in safe syntax-only (/Zs, default) or temp object (/c) mode without touching locked Data\\*_64.dll files.',
+      'Compile-check a Sierra Chart ACSIL C++ study (or batch via filePaths) using local MSVC cl.exe (/std:c++17 /EHa /GR- /Zs) with allowlisted disk-cached MSVC env, header-backed error suggestions, and combined 23-rule lint by default without touching locked Data\\*_64.dll files.',
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -201,6 +208,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         filePath: {
           type: 'string',
           description: 'Path to the .cpp study file (filename inside ACS_Source or absolute path inside allowed roots).',
+        },
+        filePaths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional batch of up to 8 .cpp file paths to compile-check and lint in one call.',
         },
         mode: {
           type: 'string',
@@ -211,12 +223,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: 'number',
           description: 'MSVC warning level: 3 (default) or 4.',
         },
+        includeLint: {
+          type: 'boolean',
+          description: 'Also run 23-rule lint_study in the same call (default: true).',
+        },
         includeBuildLog: {
           type: 'boolean',
           description: 'Also parse and attach diagnostics from ACS_Source\\BuildProgramOutput.txt if present.',
         },
       },
-      required: ['filePath'],
       additionalProperties: false,
     },
   },
@@ -224,7 +239,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: 'inspect_scid',
     cliCommand: 'scid [path]',
     description:
-      'Inspect a Sierra Chart .scid intraday data file in O(1) time (record count, first/last timestamp, OHLCV, bloat/staleness warnings) or scan the Sierra Data directory for large/stale .scid files.',
+      'Inspect a Sierra Chart .scid intraday data file in O(1) time (record count, OHLCV, bloat/staleness) or O(log N) binary-search any UTC timestamp window returning aggregated OHLCV/Delta/VWAP bars, or omit filePath to scan Data\\ for large/stale .scid files.',
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -232,6 +247,22 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         filePath: {
           type: 'string',
           description: 'Optional .scid filename inside Sierra Data\\ or absolute path. Omit to scan the Data directory for largest and stale (>30d) .scid files.',
+        },
+        startTime: {
+          type: 'string',
+          description: 'Optional ISO-8601 UTC start timestamp with Z or explicit offset (e.g. 2026-12-15T14:30:00Z) for O(log N) binary-search slicing.',
+        },
+        endTime: {
+          type: 'string',
+          description: 'Optional ISO-8601 UTC end timestamp with Z or explicit offset for slicing.',
+        },
+        tailBars: {
+          type: 'number',
+          description: 'Optional max aggregated bars to return from the slice or file tail (1-120, default 30).',
+        },
+        aggregateMinutes: {
+          type: 'number',
+          description: 'Optional bar aggregation interval in minutes when slicing (1-1440, default 5).',
         },
         limit: {
           type: 'number',
@@ -245,7 +276,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: 'inspect_chartbook',
     cliCommand: 'chartbook <file>',
     description:
-      'Read-only heuristic inspection of a Sierra Chart .Cht chartbook (decompressed with 32 MB zip-bomb cap) listing detected custom DLLs, scsf_ functions, and symbol strings. Never modifies chartbooks.',
+      'Read-only heuristic inspection of a Sierra Chart .Cht chartbook (32 MB zip-bomb cap) listing detected custom DLLs, scsf_ functions, symbols, and dependency health (missing/stale DLLs where .cpp is newer than _64.dll, plus large/stale .scid files). Never modifies chartbooks.',
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -256,6 +287,53 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
       required: ['filePath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_logs',
+    cliCommand: 'logs --source <src>',
+    description:
+      'Read-only binary decoder for Sierra Chart TradeActivityLogs\\*.data (order submits, fills, rejects, OCO parent links with account IDs redacted by default and SymbolSettings price scaling) and CrashReports\\*.dmp minidumps (exception + faulting module/offset + timestamp-verified .map lookup, never reading process memory).',
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: {
+          type: 'string',
+          description: 'Log source to inspect: trade-activity (TradeActivityLogs\\*.data) or crash (CrashReports\\*.dmp).',
+          enum: ['trade-activity', 'crash'],
+        },
+        filePath: {
+          type: 'string',
+          description: 'Optional specific .data or .dmp filename inside TradeActivityLogs\\ or CrashReports\\ (defaults to most active/recent).',
+        },
+        date: {
+          type: 'string',
+          description: 'Optional strict YYYY-MM-DD filter when selecting trade-activity logs.',
+        },
+        accountAlias: {
+          type: 'string',
+          description: 'Optional redacted account slot alias returned by availableAccountsForDate (e.g. "acct#1", "acct#2", "none").',
+        },
+        symbol: {
+          type: 'string',
+          description: 'Optional symbol substring filter for trade-activity records (e.g. MES, MNQ, ES).',
+        },
+        orderId: {
+          type: 'string',
+          description: 'Optional InternalOrderID or ParentInternalOrderID filter.',
+        },
+        onlyOrders: {
+          type: 'boolean',
+          description: 'If true, return only records attached to an order ID (skips position cleanup notices).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max most-recent trade-activity records to return (1-60, default 20).',
+        },
+      },
+      required: ['source'],
       additionalProperties: false,
     },
   },
@@ -475,9 +553,9 @@ export class SierraWorkspace {
               `Build a Sierra Chart ACSIL C++ study for: ${goal}\n${target}\n` +
               'Workflow:\n' +
               '1. Call `doctor` (or read `sierra://env`) and `sierra://pitfalls` to confirm local Sierra build and 2980+ double-array rules.\n' +
-              '2. Call `lookup_acsil` for every `sc.*` API, struct, and enum you plan to use, and `search_sierra_source` for official Sierra examples.\n' +
+              '2. Batch-verify every `sc.*` API, struct, and enum in one call via `lookup_acsil(queries: "SymA,SymB,...")`, and use `search_sierra_source` for official Sierra examples.\n' +
               '3. Write clean, pure-ASCII C++17 code (use `(std::max)`/`(std::min)`, `SCDateTime::HMSToTime`, teardown-safe GDI/persistent pointers).\n' +
-              '4. Run `lint_study` and `compile_check_study` (`mode: "syntax"`) and fix all findings until both pass cleanly.',
+              '4. Run `compile_check_study` (`mode: "syntax"`, which runs 23-rule lint + local MSVC `/Zs` in one call on Windows; use `lint_study` on Linux/macOS) and fix all findings until it passes cleanly.',
           },
         },
       ]
@@ -493,9 +571,9 @@ export class SierraWorkspace {
             text:
               `Debug the Sierra Chart ACSIL study at ${fp}.\n${symptom}\n` +
               'Workflow:\n' +
-              '1. Run `lint_study` and `compile_check_study` (with `includeBuildLog: true`) on the file.\n' +
-              '2. For every missing/mismatched symbol or field, call `lookup_acsil` against the user\'s local headers.\n' +
-              '3. Propose minimal, exact fixes and re-run `lint_study` + `compile_check_study` to verify zero errors.',
+              '1. Run `compile_check_study` (with `includeBuildLog: true` - runs 23-rule lint + MSVC `/Zs` with header-backed fix hints in one call) on the file.\n' +
+              '2. For any remaining missing/mismatched symbols, batch-query them via `lookup_acsil(queries: "...")` against the user\'s local headers.\n' +
+              '3. Propose minimal, exact fixes and re-run `compile_check_study` to verify zero errors.',
           },
         },
       ]
@@ -510,8 +588,8 @@ export class SierraWorkspace {
             text:
               `Review the Sierra Chart ACSIL study at ${fp}.\n` +
               'Workflow:\n' +
-              '1. Run `lint_study` and `compile_check_study` (`warningLevel: 4`) on the file.\n' +
-              '2. Read the study via `read_sierra_source` and verify every ACSIL call against `lookup_acsil`.\n' +
+              '1. Run `compile_check_study` (`warningLevel: 4`, which includes 23-rule lint by default on Windows; use `lint_study` on Linux/macOS) on the file.\n' +
+              '2. Read the study via `read_sierra_source` and batch-verify key ACSIL calls via `lookup_acsil(queries: "...")`.\n' +
               '3. Check Chart Replay safety (`GetCurrentDateTime`, no future-bar lookahead), full-recalc safety, GDI teardown/DPI, and input-index backwards compatibility.',
           },
         },
@@ -570,10 +648,30 @@ export class SierraWorkspace {
       }
 
       case 'lookup_acsil': {
-        const query = String(args['query'] ?? '').trim()
-        if (!query) throw new Error('lookup_acsil requires a non-empty "query".')
         const idx = this.getHeaderIndex()
-        const res = lookupAcsil(idx, query, {
+        const batchRaw = typeof args['queries'] === 'string' ? args['queries'].trim() : ''
+        const singleRaw = typeof args['query'] === 'string' ? args['query'].trim() : ''
+        if (batchRaw) {
+          const list = batchRaw.split(',').map((s) => s.trim()).filter(Boolean)
+          if (list.length === 0) throw new Error('lookup_acsil "queries" must contain at least one symbol.')
+          return lookupAcsilBatch(idx, list, {
+            kind: typeof args['kind'] === 'string' ? args['kind'] : undefined,
+            header: typeof args['header'] === 'string' ? args['header'] : undefined,
+            detail: args['detail'] === 'full' ? 'full' : 'summary',
+            limitPerQuery: typeof args['limit'] === 'number' ? args['limit'] : undefined,
+          })
+        }
+        if (!singleRaw) throw new Error('lookup_acsil requires a non-empty "query" or comma-separated "queries".')
+        if (singleRaw.includes(',')) {
+          const list = singleRaw.split(',').map((s) => s.trim()).filter(Boolean)
+          return lookupAcsilBatch(idx, list, {
+            kind: typeof args['kind'] === 'string' ? args['kind'] : undefined,
+            header: typeof args['header'] === 'string' ? args['header'] : undefined,
+            detail: args['detail'] === 'full' ? 'full' : 'summary',
+            limitPerQuery: typeof args['limit'] === 'number' ? args['limit'] : undefined,
+          })
+        }
+        const res = lookupAcsil(idx, singleRaw, {
           kind: typeof args['kind'] === 'string' ? args['kind'] : undefined,
           header: typeof args['header'] === 'string' ? args['header'] : undefined,
           detail: args['detail'] === 'full' ? 'full' : 'summary',
@@ -632,27 +730,85 @@ export class SierraWorkspace {
       }
 
       case 'compile_check_study': {
-        const rawPath = String(args['filePath'] ?? '').trim()
-        if (!rawPath) throw new Error('compile_check_study requires "filePath".')
         const inst = this.requireSierraInstall()
+        const idx = this.getHeaderIndex()
         const mode = args['mode'] === 'object' ? 'object' : 'syntax'
         const warningLevel = args['warningLevel'] === 4 ? 4 : 3
-        const res = await compileCheckStudy({
-          filePath: this.resolveStudyPath(rawPath),
-          acsSourceDir: inst.acsSourceDir,
-          dataDir: inst.dataDir,
-          extraRoots: this.config.extraRoots,
-          cacheDir: this.config.cacheDir,
-          mode,
-          warningLevel,
-        })
+        const includeLint = args['includeLint'] !== false
+
+        const runOne = async (fp: string) => {
+          const resolvedCand = this.resolveStudyPath(fp)
+          const res = await compileCheckStudy({
+            filePath: resolvedCand,
+            acsSourceDir: inst.acsSourceDir,
+            dataDir: inst.dataDir,
+            extraRoots: this.config.extraRoots,
+            cacheDir: this.config.cacheDir,
+            mode,
+            warningLevel,
+            headerIndex: idx,
+          })
+          let lintSummary: ReturnType<typeof lintStudySource> | undefined
+          if (includeLint) {
+            const { resolvedPath, text } = readFileSafe(resolvedCand, {
+              allowedRoots: [inst.acsSourceDir, ...this.config.extraRoots],
+              allowedExtensions: ['.cpp', '.cc', '.cxx', '.h', '.hpp'],
+              maxBytes: 12 * 1024 * 1024,
+            })
+            lintSummary = lintStudySource(path.basename(resolvedPath), text, idx)
+          }
+          return {
+            ...res,
+            ...(lintSummary
+              ? {
+                  lint: {
+                    findingCount: lintSummary.findingCount,
+                    errorCount: lintSummary.errorCount,
+                    warningCount: lintSummary.warningCount,
+                    findings: lintSummary.findings,
+                  },
+                }
+              : {}),
+          }
+        }
+
+        const batchFiles: string[] = Array.isArray(args['filePaths'])
+          ? (args['filePaths'] as unknown[]).map((x) => String(x ?? '').trim()).filter(Boolean).slice(0, 8)
+          : typeof args['filePaths'] === 'string' && args['filePaths'].trim()
+            ? args['filePaths'].trim().split(',').map((s) => s.trim()).filter(Boolean).slice(0, 8)
+            : []
+
+        if (batchFiles.length > 0) {
+          const results: Array<Record<string, unknown>> = []
+          for (const f of batchFiles) {
+            try {
+              const r = await runOne(f)
+              results.push({ ...r, rawExcerpt: r.rawExcerpt.slice(0, 600) })
+            } catch (err: unknown) {
+              results.push({
+                ok: false,
+                file: path.basename(f),
+                error: err instanceof Error ? err.message : String(err),
+              })
+            }
+          }
+          return {
+            ok: results.every((r) => r['ok'] === true),
+            checkedCount: results.length,
+            results,
+          }
+        }
+
+        const rawPath = String(args['filePath'] ?? '').trim()
+        if (!rawPath) throw new Error('compile_check_study requires "filePath" or "filePaths".')
+        const single = await runOne(rawPath)
         if (args['includeBuildLog']) {
           const buildLog = readBuildProgramOutput(inst.acsSourceDir)
           if (buildLog.exists) {
-            return { ...res, buildProgramOutput: buildLog }
+            return { ...single, buildProgramOutput: buildLog }
           }
         }
-        return res
+        return single
       }
 
       case 'inspect_scid': {
@@ -662,14 +818,51 @@ export class SierraWorkspace {
           const limit = typeof args['limit'] === 'number' ? args['limit'] : 15
           return scanScidDirectory(inst.dataDir, limit)
         }
-        return inspectScidFile(this.resolveDataPath(rawPath), [inst.dataDir, ...this.config.extraRoots])
+        return inspectScidFile(
+          this.resolveDataPath(rawPath),
+          [inst.dataDir, ...this.config.extraRoots],
+          {
+            startTime: typeof args['startTime'] === 'string' ? args['startTime'] : undefined,
+            endTime: typeof args['endTime'] === 'string' ? args['endTime'] : undefined,
+            tailBars: typeof args['tailBars'] === 'number' ? args['tailBars'] : undefined,
+            aggregateMinutes: typeof args['aggregateMinutes'] === 'number' ? args['aggregateMinutes'] : undefined,
+          },
+          inst.rootDir
+        )
       }
 
       case 'inspect_chartbook': {
         const rawPath = String(args['filePath'] ?? '').trim()
         if (!rawPath) throw new Error('inspect_chartbook requires "filePath".')
         const inst = this.requireSierraInstall()
-        return inspectChartbook(this.resolveDataPath(rawPath), [inst.dataDir, ...this.config.extraRoots])
+        return inspectChartbook(this.resolveDataPath(rawPath), [inst.dataDir, ...this.config.extraRoots], {
+          dataDir: inst.dataDir,
+          acsSourceDir: inst.acsSourceDir,
+        })
+      }
+
+      case 'inspect_logs': {
+        const inst = this.requireSierraInstall()
+        const source = args['source'] === 'crash' ? 'crash' : args['source'] === 'trade-activity' ? 'trade-activity' : ''
+        if (!source) throw new Error('inspect_logs requires "source": "trade-activity" or "crash".')
+        if (source === 'crash') {
+          return inspectCrashDumps({
+            sierraRootDir: inst.rootDir,
+            cacheDir: this.config.cacheDir,
+            filePath: typeof args['filePath'] === 'string' ? args['filePath'] : undefined,
+          })
+        }
+        return inspectTradeActivityLogs({
+          sierraRootDir: inst.rootDir,
+          filePath: typeof args['filePath'] === 'string' ? args['filePath'] : undefined,
+          date: typeof args['date'] === 'string' ? args['date'] : undefined,
+          accountAlias: typeof args['accountAlias'] === 'string' ? args['accountAlias'] : undefined,
+          symbol: typeof args['symbol'] === 'string' ? args['symbol'] : undefined,
+          orderId: typeof args['orderId'] === 'string' ? args['orderId'] : undefined,
+          onlyOrders: Boolean(args['onlyOrders']),
+          limit: typeof args['limit'] === 'number' ? args['limit'] : undefined,
+          redactAccounts: true,
+        })
       }
 
       case 'diff_acsil_version': {
@@ -705,6 +898,7 @@ export class SierraWorkspace {
           mode: 'dll',
           allowDllWrite: this.config.capabilities.allowDllWrite,
           warningLevel,
+          headerIndex: this.getHeaderIndex(),
         })
       }
 
@@ -715,9 +909,9 @@ export class SierraWorkspace {
 }
 
 /**
- * Bound JSON tool output to ~8 KB while ALWAYS emitting valid JSON.
+ * Bound JSON tool output to ~16 KB while ALWAYS emitting valid JSON.
  */
-export function serializeBoundedResult(data: unknown, maxChars = 8200): string {
+export function serializeBoundedResult(data: unknown, maxChars = 16384): string {
   const full = JSON.stringify(data, null, 2)
   if (full.length <= maxChars) return full
   const compact = JSON.stringify(data)

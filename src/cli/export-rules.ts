@@ -25,9 +25,9 @@ Use this skill whenever writing, editing, reviewing, or debugging Sierra Chart A
 ## Mandatory Workflow
 
 1. **Check the user's exact local build first:** Call \`doctor\` (or read \`sierra://env\`) to confirm Sierra Chart App Version, \`SC_DLL_VERSION\`, and \`t_ChartArrayDataType\` (\`double\` on 2980+).
-2. **Never guess ACSIL signatures or struct fields:** Before calling any \`sc.*\` method, struct, enum, or macro, call \`lookup_acsil\`.
+2. **Batch-verify ACSIL signatures and struct fields:** Before calling any \`sc.*\` method, struct, enum, or macro, batch-check them in one call via \`lookup_acsil(queries: "SymA,SymB,...")\`.
 3. **Follow official Sierra idioms:** Call \`search_sierra_source\` and \`read_sierra_source\` to inspect how Sierra's own \`Studies*.cpp\` and example files implement GDI, Market Profile/TPO, order entry, or cross-chart APIs.
-4. **Always lint and compile-check before finishing:** Run \`lint_study\` and \`compile_check_study\` (\`mode: "syntax"\`) on the modified \`.cpp\` file and resolve every error and warning.
+4. **Always lint and compile-check in one pass before finishing:** On Windows, run \`compile_check_study\` (\`mode: "syntax"\` - runs 23-rule \`lint_study\` + local MSVC \`/Zs\` with header-backed fix hints in a single call) and resolve every error and warning. On Linux/macOS (or for lint-only passes), call \`lint_study\` directly.
 
 ## High-Value ACSIL 2980+ Rules
 
@@ -52,9 +52,9 @@ This workspace uses **\`sierrachart-mcp\`** (MCP server + CLI) to inspect the lo
 
 ## Rules for Sierra Chart C++ Work
 
-1. **Verify every ACSIL symbol locally:** Call \`lookup_acsil\` (or run \`sierrachart-mcp lookup <symbol> --json\`) before using any \`sc.*\` API, struct member, enum, or macro. Do not rely on memory for Sierra 2980+ APIs.
+1. **Batch-verify every ACSIL symbol locally:** Call \`lookup_acsil(queries: "SymA,SymB,...")\` (or \`sierrachart-mcp lookup --queries SymA,SymB --json\`) before using any \`sc.*\` API, struct member, enum, or macro. Do not rely on memory for Sierra 2980+ APIs.
 2. **Inspect official examples:** Use \`search_sierra_source\` and \`read_sierra_source\` to match Sierra Chart's exact patterns.
-3. **Lint + MSVC check before handing back:** Always run \`lint_study\` and \`compile_check_study\` (or \`sierrachart-mcp lint <file>\` + \`sierrachart-mcp check <file>\`) and confirm zero errors.
+3. **Combined lint + MSVC check before handing back:** On Windows, run \`compile_check_study\` (or \`sierrachart-mcp check <file>\` - runs 23-rule lint + MSVC \`/Zs\` in one call) and confirm zero errors. On Linux/macOS, run \`lint_study\` (\`sierrachart-mcp lint <file>\`).
 4. **Never touch locked DLLs or edit \`.Cht\` files:** Compile checks default to syntax-only (\`/Zs\`). Chartbook inspection is strictly read-only.
 
 ## Available Core Tools
@@ -74,10 +74,10 @@ alwaysApply: false
 
 When editing Sierra Chart ACSIL C++ files (\`#include "sierrachart.h"\` or \`SCSFExport scsf_*\`):
 
-1. Call \`lookup_acsil\` before writing any \`sc.*\` call, struct field, enum, or macro so declarations match the user's exact local Sierra Chart build.
+1. Batch-check symbols via \`lookup_acsil(queries: "SymA,SymB,...")\` before writing any \`sc.*\` call, struct field, enum, or macro so declarations match the user's exact local Sierra Chart build.
 2. Call \`search_sierra_source\` / \`read_sierra_source\` when implementing GDI HUDs, Market Profile / TPO readers, trade statistics, or cross-chart studies.
 3. Avoid known 2980+ traps: wrap \`(std::max)\`/\`(std::min)\`, use \`SCDateTime::HMSToTime\`, keep prices in \`double\`, set \`MaintainTradeStatisticsAndTradesData = 1\` for V2 trade stats, clear \`p_GDIFunction\` on \`LastCallToFunction || HideStudy\`, and stick to pure ASCII on-chart text.
-4. Before finishing, run \`lint_study\` and \`compile_check_study\` and fix all errors.
+4. Before finishing, run \`compile_check_study\` (runs 23-rule lint + local MSVC \`/Zs\` in one call on Windows; use \`lint_study\` on Linux/macOS) and fix all errors.
 `
 }
 

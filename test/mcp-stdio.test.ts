@@ -98,11 +98,14 @@ describe('MCP stdio protocol & schema discipline', () => {
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'lookup_acsil', arguments: { query: 's_TradeStatistics' } },
+        params: { name: 'lookup_acsil', arguments: { queries: 's_TradeStatistics,HMSToTime' } },
       })
       const lookupRes = await waitForId(3)
       const content = (lookupRes['result'] as { content: Array<{ text: string }> }).content[0]!.text
+      const parsedLookup = JSON.parse(content) as Record<string, unknown>
+      expect(parsedLookup['truncated']).toBeUndefined()
       expect(content).toContain('TotalFlatToFlatTrades')
+      expect(content).toContain('HMSToTime')
     } finally {
       child.kill()
       mock.cleanup()

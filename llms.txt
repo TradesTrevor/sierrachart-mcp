@@ -1,6 +1,6 @@
 # sierrachart-mcp
 
-> Local, version-exact MCP server, CLI, 16-rule header-adaptive static linter, and 3-layer sandboxed MSVC compile checker for Sierra Chart ACSIL C++ development. Zero telemetry, MIT-licensed, works across all AI coding agents.
+> Local, version-exact MCP server, CLI, 23-rule header-adaptive & runtime-hazard static linter, 3-layer sandboxed MSVC compile checker, and Sierra binary log/SCID/chartbook inspector for Sierra Chart ACSIL C++ development. Zero telemetry, MIT-licensed, works across all AI coding agents.
 
 ## Quick Install & Setup
 
@@ -14,20 +14,21 @@ sierrachart-mcp export-rules .  # Non-destructively add agent rules to a study r
 ## Recommended Agent Workflow for Sierra Chart C++
 
 1. Call `doctor` (or read `sierra://env`) to confirm the user's exact local Sierra Chart App Version, `SC_DLL_VERSION`, and `t_ChartArrayDataType` (`double` on 2980+).
-2. Call `lookup_acsil` before writing any `sc.*` call, struct field, enum, or macro.
+2. Batch-verify ACSIL signatures and struct fields in one round-trip via `lookup_acsil(queries: "SymA,SymB,...")` before writing any `sc.*` call, struct field, enum, or macro.
 3. Call `search_sierra_source` / `read_sierra_source` to check official `Studies*.cpp` and example idioms for GDI, Market Profile/TPO, trade statistics, or order entry.
-4. After writing or editing a study, run `lint_study` and `compile_check_study` (`mode: "syntax"`) until both return 0 errors.
+4. After writing or editing a study, run `compile_check_study` (`mode: "syntax"` - runs 23-rule `lint_study` + local MSVC `/Zs` with header-backed fix hints in a single call on Windows; call `lint_study` directly on Linux/macOS) until it returns 0 errors.
 
 ## MCP Tools & CLI Commands
 
 - `doctor` (`sierrachart-mcp doctor`): Inspect the local Sierra Chart installation(s), App vs SC_DLL_VERSION, t_ChartArrayDataType, header index health, MSVC Build Tools availability, and enabled capabilities.
-- `lookup_acsil` (`sierrachart-mcp lookup <query>`): Look up exact declarations, overloads, struct members, enums, typedefs, and macros from the user's local Sierra Chart ACS_Source headers.
+- `lookup_acsil` (`sierrachart-mcp lookup <query>`): Look up exact declarations, overloads, struct members, enums, typedefs, and macros from the user's local Sierra Chart ACS_Source headers. Supports single query or comma-separated batch queries (up to 12 symbols in one call).
 - `search_sierra_source` (`sierrachart-mcp search <query>`): Search across the user's local Sierra Chart headers, 600+ official built-in Studies*.cpp, and example C++ files for real ACSIL idioms and API usage.
 - `read_sierra_source` (`sierrachart-mcp read`): Read a bounded slice (<= 200 lines / ~5.6 KB) of a local Sierra Chart header, official study by scsf_ name, or user study file inside allowed roots.
-- `lint_study` (`sierrachart-mcp lint <file>`): Run 16 header-adaptive static checks against a Sierra Chart ACSIL C++ study file (bare std::max, removed HMS_TIME/FreeDLL, unqualified HMSToTime, legacy V2 trade stats, GDI teardown/DPI/ASCII, double array narrowing, /GR- RTTI, BHCS bug, persistent pointer leaks).
-- `compile_check_study` (`sierrachart-mcp check <file>`): Compile-check a Sierra Chart ACSIL C++ study using local MSVC cl.exe (/std:c++17 /EHa /GR- /I ACS_Source) in safe syntax-only (/Zs, default) or temp object (/c) mode without touching locked Data\*_64.dll files.
-- `inspect_scid` (`sierrachart-mcp scid [path]`): Inspect a Sierra Chart .scid intraday data file in O(1) time (record count, first/last timestamp, OHLCV, bloat/staleness warnings) or scan the Sierra Data directory for large/stale .scid files.
-- `inspect_chartbook` (`sierrachart-mcp chartbook <file>`): Read-only heuristic inspection of a Sierra Chart .Cht chartbook (decompressed with 32 MB zip-bomb cap) listing detected custom DLLs, scsf_ functions, and symbol strings. Never modifies chartbooks.
+- `lint_study` (`sierrachart-mcp lint <file>`): Run 23 header-adaptive & silent runtime-hazard checks against a Sierra Chart ACSIL C++ study file (bare std::max, removed HMS_TIME/FreeDLL, unqualified HMSToTime, legacy V2 trade stats, future-bar lookahead, unguarded negative index, mutable static state, SCString variadic Format, unguarded alerts/logs, unthrottled UpdateAlways heavy calls, GDI teardown/DPI/ASCII, double narrowing, /GR- RTTI). Supports // sclint-disable and // sclint-disable-next-line.
+- `compile_check_study` (`sierrachart-mcp check [file]`): Compile-check a Sierra Chart ACSIL C++ study (or batch via filePaths) using local MSVC cl.exe (/std:c++17 /EHa /GR- /Zs) with allowlisted disk-cached MSVC env, header-backed error suggestions, and combined 23-rule lint by default without touching locked Data\*_64.dll files.
+- `inspect_scid` (`sierrachart-mcp scid [path]`): Inspect a Sierra Chart .scid intraday data file in O(1) time (record count, OHLCV, bloat/staleness) or O(log N) binary-search any UTC timestamp window returning aggregated OHLCV/Delta/VWAP bars, or omit filePath to scan Data\ for large/stale .scid files.
+- `inspect_chartbook` (`sierrachart-mcp chartbook <file>`): Read-only heuristic inspection of a Sierra Chart .Cht chartbook (32 MB zip-bomb cap) listing detected custom DLLs, scsf_ functions, symbols, and dependency health (missing/stale DLLs where .cpp is newer than _64.dll, plus large/stale .scid files). Never modifies chartbooks.
+- `inspect_logs` (`sierrachart-mcp logs --source <src>`): Read-only binary decoder for Sierra Chart TradeActivityLogs\*.data (order submits, fills, rejects, OCO parent links with account IDs redacted by default and SymbolSettings price scaling) and CrashReports\*.dmp minidumps (exception + faulting module/offset + timestamp-verified .map lookup, never reading process memory).
 - `diff_acsil_version` (`sierrachart-mcp diff [snapshot]`): Compare the current local Sierra Chart header snapshot against a prior local snapshot captured before a Sierra update, showing added, removed, and changed ACSIL declarations.
 - `fetch_sierra_doc` (`sierrachart-mcp doc <slug>`) [opt-in: allowWebDocs]: Opt-in: Fetch a specific documentation page from sierrachart.com/index.php?page=doc/<slug> (24h cached, 1 MB cap, no redirects). Enabled only via local config/env.
 - `build_dll` (`sierrachart-mcp build-dll <file>`) [opt-in: allowBuildDll]: Opt-in: Compile a study into a 64-bit DLL using local MSVC. Writes to a staging folder by default; writes to Sierra Data\ only when allowDllWrite is also enabled.
@@ -57,5 +58,6 @@ sierrachart-mcp export-rules .  # Non-destructively add agent rules to a study r
 - [templates/AGENTS.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/templates/AGENTS.md): Drop-in study repo instructions for Codex, Claude Code, and terminal agents
 - [templates/sierrachart.mdc](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/templates/sierrachart.mdc): Cursor rule file for `.cpp` / `.h` study repos
 - [benchmarks/results/2026-12-15-v2.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/benchmarks/results/2026-12-15-v2.md): 45-study (15 tasks x 3 arms) reproducible benchmark report with Fisher exact p-values and grader methodology
+- [benchmarks/results/2026-12-15-v02.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/benchmarks/results/2026-12-15-v02.md): v0.2.0 reproducible benchmark report (runtime-hazard recall/precision + live speed & binary tool timings)
 - [CONTRIBUTING.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/CONTRIBUTING.md): Local dev checks and strict legal hygiene rules
 - [CHANGELOG.md](https://github.com/TradesTrevor/sierrachart-mcp/blob/main/CHANGELOG.md): Release history
