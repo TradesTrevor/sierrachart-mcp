@@ -1,6 +1,7 @@
 # sierrachart-mcp
 
 [![CI](https://github.com/TradesTrevor/sierrachart-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/TradesTrevor/sierrachart-mcp/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/sierrachart-mcp.svg)](https://www.npmjs.com/package/sierrachart-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
 [![Zero Telemetry](https://img.shields.io/badge/telemetry-none-success.svg)](SECURITY.md)
